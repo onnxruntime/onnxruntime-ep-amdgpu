@@ -70,8 +70,10 @@ private:
                                                           _Outptr_result_maybenull_ OrtCustomOpDomain** domains,
                                                           _Out_ size_t num_domains) noexcept;
 
-    void CreateDMLAndD3DResources();
-    Microsoft::WRL::ComPtr<ID3D12Device> CreateD3d12Device();
+    // Create the D3D12 device. When `requested_luid` is non-null (ORT selected a specific device for
+    // this EP) the adapter whose InstanceLuid matches is used; otherwise the preferred adapter
+    // (discrete over integrated, then most dedicated VRAM).
+    Microsoft::WRL::ComPtr<ID3D12Device> CreateD3d12Device(const LUID* requested_luid = nullptr);
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> CreateCommandQueue(const Microsoft::WRL::ComPtr<ID3D12Device>& device);
     Microsoft::WRL::ComPtr<IDMLDevice> CreateDMLDevice(const Microsoft::WRL::ComPtr<ID3D12Device>& device);
     bool IsCpuAllocator(const OrtMemoryInfo* memory_info);
@@ -86,8 +88,6 @@ private:
     Ort::MemoryInfo cpu_input_allocator_;
 
     Microsoft::WRL::ComPtr<ID3D12Device> d3d12_device;
-    Microsoft::WRL::ComPtr<ID3D12CommandQueue> cmd_queue;
-    Microsoft::WRL::ComPtr<IDMLDevice> dml_device;
 
     // Factory-scoped host-accessible (CUSTOM/L0) allocator — shared across ALL EP instances so the
     // decode-input allocation map is single. GPU-KV makes OGA create 2 sessions (dummy-allocator +

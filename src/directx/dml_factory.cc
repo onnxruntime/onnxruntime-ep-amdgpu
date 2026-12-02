@@ -1,12 +1,17 @@
 // Copyright (c) Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <string>
+#include <vector>
 #include <DirectML.h>
 
 #include "dml_ep.h"
 #include "dml_factory.h"
+#include "common/parse_string.h"  // ToInteger (parse ORT "LUID" metadata)
 #include "DmlExecutionProvider/ErrorHandling.h"  // ThrowIfDeviceRemovedOrFailed + DIRECTX_DEVICE_REMOVED_MARKER
 #include "onnxruntime_env_config_keys.h"  // kOrtEnvAllowVirtualDevices (Track-2 AOT virtual device)
 
@@ -207,6 +212,96 @@ D3D12_COMMAND_LIST_TYPE CalculateCommandListType(ID3D12Device* d3d12_device)
 #endif
 }
 
+// ---- Adapter selection --------------------------------------------------------------------------
+// Two inputs decide which adapter the DML device is created on:
+//   1. A device explicitly selected by ORT for this EP. ORT passes the chosen OrtHardwareDevice to
+//      CreateEp and publishes its adapter LUID (a decimal string under the "LUID" metadata key — the
+//      same key and encoding the MIGraphX factory matches). When present it is authoritative and is
+//      matched against each DXCore adapter's InstanceLuid.
+//   2. Otherwise, a "best GPU" heuristic over the enumerated adapters. DXCore's HighPerformance
+//      ordering is only a hint and does not reliably rank the most capable adapter first, so the
+//      adapters are ranked by concrete properties instead: discrete over integrated, then dedicated
+//      video memory.
+
+bool TryGetAdapterInstanceLuid(IDXCoreAdapter* adapter, LUID& out_luid) {
+    return adapter != nullptr &&
+        SUCCEEDED(adapter->GetProperty(DXCoreAdapterProperty::InstanceLuid, sizeof(out_luid), &out_luid));
+}
+
+bool LuidsEqual(const LUID& a, const LUID& b) {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+std::optional<LUID> LuidFromMetadataString(std::string_view luid_str) {
+    try {
+        const uint64_t value = ToInteger<uint64_t>(luid_str);
+        static_assert(sizeof(LUID) == sizeof(uint64_t), "LUID must be 8 bytes to round-trip the metadata value");
+        LUID luid{};
+        std::memcpy(&luid, &value, sizeof(luid));
+        return luid;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+// The adapter LUID ORT selected for this EP, read from the OrtHardwareDevice metadata, if present.
+// Any failure (no device, missing/unparseable LUID, metadata accessor error) returns nullopt so the
+// caller treats it as "no selection" and uses the heuristic, rather than failing device creation.
+std::optional<LUID> GetRequestedAdapterLuid(const OrtHardwareDevice* device) {
+    if (device == nullptr) {
+        return std::nullopt;
+    }
+    try {
+        Ort::ConstHardwareDevice hw{device};
+        const auto metadata = hw.Metadata().GetKeyValuePairs();
+        const auto it = metadata.find("LUID");
+        if (it == metadata.end()) {
+            return std::nullopt;
+        }
+        return LuidFromMetadataString(it->second);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+// Ranking key for the "best GPU" heuristic: discrete before integrated, then more dedicated VRAM.
+struct AdapterScore {
+    int discrete = 0;              // 1 = discrete (not integrated), 0 = integrated
+    uint64_t dedicated_vram = 0;   // DedicatedAdapterMemory, bytes
+    bool operator<(const AdapterScore& other) const {
+        if (discrete != other.discrete) return discrete < other.discrete;
+        return dedicated_vram < other.dedicated_vram;
+    }
+};
+
+AdapterScore ScoreAdapter(IDXCoreAdapter* adapter) {
+    AdapterScore score;
+    if (adapter == nullptr) {
+        return score;
+    }
+    bool integrated = false;
+    if (adapter->IsPropertySupported(DXCoreAdapterProperty::IsIntegrated)) {
+        adapter->GetProperty(DXCoreAdapterProperty::IsIntegrated, &integrated);
+    }
+    score.discrete = integrated ? 0 : 1;
+    if (adapter->IsPropertySupported(DXCoreAdapterProperty::DedicatedAdapterMemory)) {
+        adapter->GetProperty(DXCoreAdapterProperty::DedicatedAdapterMemory, &score.dedicated_vram);
+    }
+    return score;
+}
+
+// Index of the most preferred adapter in a ranked list (0 for an empty/degenerate list). Ties keep
+// the earlier (DXCore-preferred) adapter.
+size_t SelectPreferredAdapterIndex(const std::vector<Microsoft::WRL::ComPtr<IDXCoreAdapter>>& adapters) {
+    size_t best = 0;
+    for (size_t i = 1; i < adapters.size(); ++i) {
+        if (ScoreAdapter(adapters[best].Get()) < ScoreAdapter(adapters[i].Get())) {
+            best = i;
+        }
+    }
+    return best;
+}
+
 }  // namespace
 
 ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, std::string_view ep_name, const Ort::Logger& default_logger)
@@ -398,14 +493,34 @@ OrtStatus* ORT_API_CALL ProviderFactory::CreateEpImpl(OrtEpFactory* this_ptr,
         // process cannot create a device; the EP only serializes the DML graph IR (device-bound
         // CompileGraph is deferred to the dispatch/GPU process).
         const bool compile_only = enable_ep_context && compile_only_opt;
+
+        // Honor the device ORT selected for this EP, if any. ORT's EP-selection ABI passes the chosen
+        // OrtHardwareDevice(s) in `devices`, whose "LUID" metadata identifies the adapter; the device
+        // is then created on that adapter rather than the heuristic pick. num_devices==0 (no device
+        // selected) leaves this empty and the best-GPU heuristic in CreateD3d12Device decides.
+        std::optional<LUID> requested_luid;
+        if (num_devices == 1 && devices != nullptr) {
+            requested_luid = GetRequestedAdapterLuid(devices[0]);
+        }
+
         Microsoft::WRL::ComPtr<ID3D12Device> d3d12_device;
         Microsoft::WRL::ComPtr<IDMLDevice> dml_device;
         Microsoft::WRL::ComPtr<ExecutionContext> context;
         if (!compile_only) {
             if (factory->d3d12_device) {
                 ThrowIfDeviceRemovedOrFailed(factory->d3d12_device->GetDeviceRemovedReason());
+                // The factory caches ONE ID3D12Device for the whole process (the host-accessible
+                // allocator and data transfer are built on it and OGA caches pointers into it), so a
+                // later session that selects a different GPU cannot be honored without rebuilding that
+                // shared state. Reuse the existing device in that case.
+                if (requested_luid) {
+                    const LUID current = factory->d3d12_device->GetAdapterLuid();
+                    if (!LuidsEqual(current, *requested_luid)) {
+                        DML_PERF_LOG("[DirectML] selected device differs from the process device; reusing existing device");
+                    }
+                }
             } else {
-                factory->d3d12_device = factory->CreateD3d12Device();
+                factory->d3d12_device = factory->CreateD3d12Device(requested_luid ? &*requested_luid : nullptr);
             }
             d3d12_device = factory->d3d12_device;
             Microsoft::WRL::ComPtr<ID3D12CommandQueue> cmd_queue = factory->CreateCommandQueue(d3d12_device);
@@ -732,30 +847,27 @@ void ProviderFactory::CreateD3DDeviceFromAdapter(IDXCoreAdapter* adapter, Micros
     }
 }
 
-void ProviderFactory::CreateDMLAndD3DResources()
+Microsoft::WRL::ComPtr<ID3D12Device> ProviderFactory::CreateD3d12Device(const LUID* requested_luid)
 {
     std::vector<Microsoft::WRL::ComPtr<IDXCoreAdapter>> rankedAdapters = GetAdapters();
 
-    // choose first adapter
-    auto adapter = rankedAdapters[0];
+    // Default to the most capable adapter (discrete > integrated, then most dedicated VRAM). If ORT
+    // selected a device for this EP (requested_luid), the adapter whose InstanceLuid matches wins.
+    size_t chosen_index = SelectPreferredAdapterIndex(rankedAdapters);
+    if (requested_luid != nullptr) {
+        for (size_t i = 0; i < rankedAdapters.size(); ++i) {
+            LUID adapter_luid{};
+            if (TryGetAdapterInstanceLuid(rankedAdapters[i].Get(), adapter_luid) &&
+                LuidsEqual(adapter_luid, *requested_luid)) {
+                chosen_index = i;
+                break;
+            }
+        }
+        // If the selected device is not among the DML-capable adapters, fall back to the heuristic
+        // pick rather than failing device creation.
+    }
 
-    CreateD3DDeviceFromAdapter(adapter.Get(), d3d12_device);
-
-    D3D12_COMMAND_QUEUE_DESC cmd_queue_desc = {};
-    cmd_queue_desc.Type = CalculateCommandListType(d3d12_device.Get());
-    cmd_queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
-
-    THROW_IF_FAILED(d3d12_device->CreateCommandQueue(&cmd_queue_desc, IID_PPV_ARGS(cmd_queue.ReleaseAndGetAddressOf())));
-
-    dml_device = CreateDMLDevice(d3d12_device);
-}
-
-Microsoft::WRL::ComPtr<ID3D12Device> ProviderFactory::CreateD3d12Device()
-{
-    std::vector<Microsoft::WRL::ComPtr<IDXCoreAdapter>> rankedAdapters = GetAdapters();
-
-    // choose first adapter
-    auto adapter = rankedAdapters[0];
+    auto adapter = rankedAdapters[chosen_index];
     Microsoft::WRL::ComPtr<ID3D12Device> d3d12_device;
     CreateD3DDeviceFromAdapter(adapter.Get(), d3d12_device);
     return d3d12_device;
