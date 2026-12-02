@@ -53,7 +53,7 @@ void InMemoryInitializers::Retain()
 void InMemoryInitializers::Register(migraphx::onnx_options& onnx_options) const
 {
     for (const auto& [name, data] : entries_) {
-        onnx_options.set_external_initializer(name, data.data(), data.size());
+        onnx_options.set_external_initializer(name, reinterpret_cast<const char*>(data.data()), data.size());
     }
 }
 
