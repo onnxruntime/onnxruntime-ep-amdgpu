@@ -115,6 +115,27 @@ DmlTensorInfo MakeTensorInfoAtAxis(
     return MakeTensorInfo(placed, dtype);
 }
 
+// Reshape a compact per-tensor/per-axis quantization Scale/ZeroPoint tensor into the
+// broadcast form the legacy DML_OPERATOR_ELEMENT_WISE_(DE)QUANTIZE_LINEAR ops require:
+// Sizes equal to the quantized tensor's, with zero strides on the broadcast (size-1) dims.
+// The backing buffer is unchanged (total_bytes preserved); only the descriptor broadcasts.
+// Mirrors ORT's DmlOperator::BroadcastQuantizationParameters. `placed` is make_quant_param's
+// output ([1,1,1,1] per-tensor, or [1,C,1,1]-style per-axis) and must share rank with input_sizes.
+DmlTensorInfo BroadcastQuantParamToInput(
+    const DmlTensorInfo& placed,
+    const std::vector<uint32_t>& input_sizes) {
+    DmlTensorInfo bc;
+    bc.data_type = placed.data_type;
+    bc.sizes = input_sizes;
+    auto packed = ComputePackedStrides(placed.sizes);
+    bc.strides.resize(placed.sizes.size());
+    for (size_t d = 0; d < placed.sizes.size(); ++d)
+        bc.strides[d] = (placed.sizes[d] > 1) ? packed[d] : 0u;
+    bc.total_bytes = placed.total_bytes;
+    bc.original_rank = placed.original_rank;
+    return bc;
+}
+
 // See header for the rationale (DML has no keepdims; the ONNX output shape must not
 // be used for rank-reducing ops). Input-rank output, each reduced axis set to 1.
 std::vector<uint32_t> ReducedOutputSizes(
@@ -4001,7 +4022,7 @@ static std::optional<TranslatedOp> TranslateSlice(
 }
 
 // ---------------------------------------------------------------------------
-// Resize → DML_OPERATOR_RESAMPLE2
+// Resize → DML_OPERATOR_RESAMPLE3
 // Computes scales from input/output shapes and applies coordinate transform
 // pixel offsets following the ONNX spec.
 // ---------------------------------------------------------------------------
@@ -4169,8 +4190,12 @@ static std::optional<TranslatedOp> TranslateResize(
     auto in_tensor  = MakeTensorInfo(in_info->sizes, in_info->data_type);
     auto out_tensor = MakeTensorInfo(out_sizes, in_info->data_type);
 
+    // Use DML_OPERATOR_RESAMPLE3 (the current Resample op, matching ORT's DmlOperatorResize).
+    // It is RESAMPLE2 plus a trailing `Antialiased` BOOL, set FALSE here since this translator
+    // handles the non-antialiased path. The DML op version an operator emits can affect the
+    // driver's metacommand heuristics, so stay on the current op rather than an older one.
     struct ResizeStorage {
-        DML_RESAMPLE2_OPERATOR_DESC desc{};
+        DML_RESAMPLE3_OPERATOR_DESC desc{};
         std::vector<float> scales;
         std::vector<float> input_offsets;
         std::vector<float> output_offsets;
@@ -4185,6 +4210,7 @@ static std::optional<TranslatedOp> TranslateResize(
     storage->desc.Scales            = storage->scales.data();
     storage->desc.InputPixelOffsets  = storage->input_offsets.data();
     storage->desc.OutputPixelOffsets = storage->output_offsets.data();
+    storage->desc.Antialiased        = FALSE;
 
     TranslatedOp result;
     result.input_tensors  = { in_tensor };
@@ -4194,7 +4220,7 @@ static std::optional<TranslatedOp> TranslateResize(
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
     result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_RESAMPLE2, &storage->desc };
+    result.op_desc = { DML_OPERATOR_RESAMPLE3, &storage->desc };
     result.fixup = [storage](TranslatedOp& self) {
         RebuildTensorDescPointers(self);
         storage->desc.InputTensor        = &self.input_tensor_descs[0];
@@ -4263,18 +4289,7 @@ static std::optional<TranslatedOp> TranslateLayerNorm(
         scale_tensor = MakeTensorInfo(PadToMinDims(scale_info->sizes, dim_count), scale_info->data_type);
     }
 
-    struct LNStorage {
-        DML_MEAN_VARIANCE_NORMALIZATION1_OPERATOR_DESC desc{};
-        std::vector<uint32_t> axes;
-    };
-    auto storage = std::make_shared<LNStorage>();
-    storage->axes = axes_vec;
-    storage->desc.Epsilon        = epsilon;
-    storage->desc.NormalizeVariance = TRUE;
-    storage->desc.AxisCount      = static_cast<UINT>(axes_vec.size());
-    storage->desc.Axes           = storage->axes.data();
-    storage->desc.FusedActivation= nullptr;
-
+    // Input / output tensor setup is identical regardless of which MVN version we emit below.
     TranslatedOp result;
     if (has_bias) {
         auto* bias_info = LookupShape(value_shapes, inputs[2]);
@@ -4299,18 +4314,61 @@ static std::optional<TranslatedOp> TranslateLayerNorm(
     result.output_tensors = { out_tensor };
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
-    result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1, &storage->desc };
 
     bool local_has_bias = has_bias;
-    result.fixup = [storage, local_has_bias](TranslatedOp& self) {
-        RebuildTensorDescPointers(self);
-        storage->desc.InputTensor  = &self.input_tensor_descs[0];
-        storage->desc.ScaleTensor  = &self.input_tensor_descs[1];
-        storage->desc.BiasTensor   = local_has_bias ? &self.input_tensor_descs[2] : nullptr;
-        storage->desc.OutputTensor = &self.output_tensor_descs[0];
-        storage->desc.Axes         = storage->axes.data();
-    };
+
+    // DML op/version selection. SimplifiedLayerNormalization is RMS-norm: it must NOT
+    // subtract the mean (normalize by sqrt(mean(x^2)+eps) only). MVN1 ALWAYS subtracts the
+    // mean (NormalizeVariance has no "skip mean" toggle), so the simplified path must use
+    // MVN2 with UseMean=FALSE — matching ORT's DmlOperatorLayerNormalization. Non-simplified
+    // routes (LayerNormalization / MeanVarianceNormalization / InstanceNormalization) keep
+    // MVN1: mean subtraction is correct there, and it matches ORT for those operators.
+    if (simplified) {
+        struct LN2Storage {
+            DML_MEAN_VARIANCE_NORMALIZATION2_OPERATOR_DESC desc{};
+            std::vector<uint32_t> axes;
+        };
+        auto storage = std::make_shared<LN2Storage>();
+        storage->axes = axes_vec;
+        storage->desc.UseMean        = FALSE;   // RMS-norm: do not subtract the mean
+        storage->desc.UseVariance    = TRUE;    // divide by sqrt(mean(x^2)+eps)
+        storage->desc.Epsilon        = epsilon;
+        storage->desc.AxisCount      = static_cast<UINT>(axes_vec.size());
+        storage->desc.Axes           = storage->axes.data();
+        storage->desc.FusedActivation= nullptr;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION2, &storage->desc };
+        result.fixup = [storage, local_has_bias](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor  = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor  = &self.input_tensor_descs[1];
+            storage->desc.BiasTensor   = local_has_bias ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor = &self.output_tensor_descs[0];
+            storage->desc.Axes         = storage->axes.data();
+        };
+    } else {
+        struct LNStorage {
+            DML_MEAN_VARIANCE_NORMALIZATION1_OPERATOR_DESC desc{};
+            std::vector<uint32_t> axes;
+        };
+        auto storage = std::make_shared<LNStorage>();
+        storage->axes = axes_vec;
+        storage->desc.Epsilon        = epsilon;
+        storage->desc.NormalizeVariance = TRUE;
+        storage->desc.AxisCount      = static_cast<UINT>(axes_vec.size());
+        storage->desc.Axes           = storage->axes.data();
+        storage->desc.FusedActivation= nullptr;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1, &storage->desc };
+        result.fixup = [storage, local_has_bias](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor  = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor  = &self.input_tensor_descs[1];
+            storage->desc.BiasTensor   = local_has_bias ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor = &self.output_tensor_descs[0];
+            storage->desc.Axes         = storage->axes.data();
+        };
+    }
     result.FixupPointers();
     return result;
 }
@@ -5199,20 +5257,26 @@ static std::optional<TranslatedOp> TranslateQuantizeLinear(
     };
     auto scale_tensor = make_quant_param(scale_info);
 
-    // DML_QUANTIZE_OPERATOR_DESC uses a QuantizationTensors array: [scale] or [scale, zero_point]
-    struct QLStorage {
-        DML_QUANTIZE_OPERATOR_DESC desc{};
-        std::vector<DML_TENSOR_DESC> quant_tensor_descs;
-    };
-    auto storage = std::make_shared<QLStorage>();
-    storage->desc.QuantizationType = has_zp
-        ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
-        : DML_QUANTIZATION_TYPE_SCALE;
+    // DML's quantized-Conv/MatMul metacommand fusion only pattern-matches the legacy
+    // DML_OPERATOR_ELEMENT_WISE_QUANTIZE_LINEAR around a Conv, not the newer
+    // DML_OPERATOR_QUANTIZE; emitting the new op disables the hardware metacommand for
+    // adjacent convs. Prefer the legacy op for per-tensor/per-axis quantization
+    // (block_size == 0, the only quantization the ELEMENT_WISE op represents); use the
+    // newer op only for block (multi-dim) quantization, which the legacy op can't express.
+    const bool use_legacy = (q_block == 0);
 
+    // Scale/ZeroPoint shape convention differs between the two DML ops: the legacy
+    // ELEMENT_WISE_(DE)QUANTIZE_LINEAR needs them broadcast to the input shape (see
+    // BroadcastQuantParamToInput), the newer DML_OPERATOR_QUANTIZE takes the compact scale
+    // as-is. Convert only for the legacy op.
+    if (use_legacy) scale_tensor = BroadcastQuantParamToInput(scale_tensor, x_tensor.sizes);
+
+    // Input / output tensor setup is identical regardless of which DML op we emit below.
     TranslatedOp result;
     if (has_zp) {
         auto* zp_info = LookupShape(value_shapes, inputs[2]);
         auto zp_tensor = make_quant_param(zp_info);
+        if (use_legacy) zp_tensor = BroadcastQuantParamToInput(zp_tensor, x_tensor.sizes);
         result.input_tensors  = { x_tensor, scale_tensor, zp_tensor };
         result.input_buffer_descs = { x_tensor.ToBufferDesc(), scale_tensor.ToBufferDesc(), zp_tensor.ToBufferDesc() };
         result.input_tensor_descs.resize(3);
@@ -5224,21 +5288,45 @@ static std::optional<TranslatedOp> TranslateQuantizeLinear(
     result.output_tensors = { out_tensor };
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
-    result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_QUANTIZE, &storage->desc };
 
     bool local_has_zp = has_zp;
-    result.fixup = [storage, local_has_zp](TranslatedOp& self) {
-        RebuildTensorDescPointers(self);
-        // Rebuild QuantizationTensors array from input slots 1 (scale) and optionally 2 (zp).
-        storage->quant_tensor_descs.clear();
-        storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
-        if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
-        storage->desc.InputTensor           = &self.input_tensor_descs[0];
-        storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
-        storage->desc.QuantizationTensors   = storage->quant_tensor_descs.data();
-        storage->desc.OutputTensor          = &self.output_tensor_descs[0];
-    };
+
+    if (use_legacy) {
+        struct QLLegacyStorage { DML_ELEMENT_WISE_QUANTIZE_LINEAR_OPERATOR_DESC desc{}; };
+        auto storage = std::make_shared<QLLegacyStorage>();
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_ELEMENT_WISE_QUANTIZE_LINEAR, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor     = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor     = &self.input_tensor_descs[1];
+            storage->desc.ZeroPointTensor = local_has_zp ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor    = &self.output_tensor_descs[0];
+        };
+    } else {
+        // DML_QUANTIZE_OPERATOR_DESC uses a QuantizationTensors array: [scale] or [scale, zero_point]
+        struct QLStorage {
+            DML_QUANTIZE_OPERATOR_DESC desc{};
+            std::vector<DML_TENSOR_DESC> quant_tensor_descs;
+        };
+        auto storage = std::make_shared<QLStorage>();
+        storage->desc.QuantizationType = has_zp
+            ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
+            : DML_QUANTIZATION_TYPE_SCALE;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_QUANTIZE, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            // Rebuild QuantizationTensors array from input slots 1 (scale) and optionally 2 (zp).
+            storage->quant_tensor_descs.clear();
+            storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
+            if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
+            storage->desc.InputTensor           = &self.input_tensor_descs[0];
+            storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
+            storage->desc.QuantizationTensors   = storage->quant_tensor_descs.data();
+            storage->desc.OutputTensor          = &self.output_tensor_descs[0];
+        };
+    }
     result.FixupPointers();
     return result;
 }
@@ -5280,19 +5368,22 @@ static std::optional<TranslatedOp> TranslateDequantizeLinear(
     };
     auto scale_tensor = make_quant_param(scale_info);
 
-    struct DQLStorage {
-        DML_DEQUANTIZE_OPERATOR_DESC desc{};
-        std::vector<DML_TENSOR_DESC> quant_tensor_descs;
-    };
-    auto storage = std::make_shared<DQLStorage>();
-    storage->desc.QuantizationType = has_zp
-        ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
-        : DML_QUANTIZATION_TYPE_SCALE;
+    // Prefer the legacy DML_OPERATOR_ELEMENT_WISE_DEQUANTIZE_LINEAR for per-tensor/per-axis
+    // quantization so DML's quantized-Conv/MatMul metacommand fusion matches (see
+    // TranslateQuantizeLinear); use the newer DML_OPERATOR_DEQUANTIZE only for block
+    // (multi-dim) quantization, which the legacy op cannot represent.
+    const bool use_legacy = (dq_block == 0);
 
+    // Legacy op requires Scale/ZeroPoint broadcast to the input shape; the newer op takes
+    // the compact scale as-is. See BroadcastQuantParamToInput / TranslateQuantizeLinear.
+    if (use_legacy) scale_tensor = BroadcastQuantParamToInput(scale_tensor, x_tensor.sizes);
+
+    // Input / output tensor setup is identical regardless of which DML op we emit below.
     TranslatedOp result;
     if (has_zp) {
         auto* zp_info = LookupShape(value_shapes, inputs[2]);
         auto zp_tensor = make_quant_param(zp_info);
+        if (use_legacy) zp_tensor = BroadcastQuantParamToInput(zp_tensor, x_tensor.sizes);
         result.input_tensors  = { x_tensor, scale_tensor, zp_tensor };
         result.input_buffer_descs = { x_tensor.ToBufferDesc(), scale_tensor.ToBufferDesc(), zp_tensor.ToBufferDesc() };
         result.input_tensor_descs.resize(3);
@@ -5304,20 +5395,43 @@ static std::optional<TranslatedOp> TranslateDequantizeLinear(
     result.output_tensors = { out_tensor };
     result.output_buffer_descs = { out_tensor.ToBufferDesc() };
     result.output_tensor_descs.resize(1);
-    result.desc_storage = storage;
-    result.op_desc = { DML_OPERATOR_DEQUANTIZE, &storage->desc };
 
     bool local_has_zp = has_zp;
-    result.fixup = [storage, local_has_zp](TranslatedOp& self) {
-        RebuildTensorDescPointers(self);
-        storage->quant_tensor_descs.clear();
-        storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
-        if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
-        storage->desc.InputTensor             = &self.input_tensor_descs[0];
-        storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
-        storage->desc.QuantizationTensors     = storage->quant_tensor_descs.data();
-        storage->desc.OutputTensor            = &self.output_tensor_descs[0];
-    };
+
+    if (use_legacy) {
+        struct DQLLegacyStorage { DML_ELEMENT_WISE_DEQUANTIZE_LINEAR_OPERATOR_DESC desc{}; };
+        auto storage = std::make_shared<DQLLegacyStorage>();
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_ELEMENT_WISE_DEQUANTIZE_LINEAR, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->desc.InputTensor     = &self.input_tensor_descs[0];
+            storage->desc.ScaleTensor     = &self.input_tensor_descs[1];
+            storage->desc.ZeroPointTensor = local_has_zp ? &self.input_tensor_descs[2] : nullptr;
+            storage->desc.OutputTensor    = &self.output_tensor_descs[0];
+        };
+    } else {
+        struct DQLStorage {
+            DML_DEQUANTIZE_OPERATOR_DESC desc{};
+            std::vector<DML_TENSOR_DESC> quant_tensor_descs;
+        };
+        auto storage = std::make_shared<DQLStorage>();
+        storage->desc.QuantizationType = has_zp
+            ? DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT
+            : DML_QUANTIZATION_TYPE_SCALE;
+        result.desc_storage = storage;
+        result.op_desc = { DML_OPERATOR_DEQUANTIZE, &storage->desc };
+        result.fixup = [storage, local_has_zp](TranslatedOp& self) {
+            RebuildTensorDescPointers(self);
+            storage->quant_tensor_descs.clear();
+            storage->quant_tensor_descs.push_back(self.input_tensor_descs[1]);
+            if (local_has_zp) storage->quant_tensor_descs.push_back(self.input_tensor_descs[2]);
+            storage->desc.InputTensor             = &self.input_tensor_descs[0];
+            storage->desc.QuantizationTensorCount = static_cast<UINT>(storage->quant_tensor_descs.size());
+            storage->desc.QuantizationTensors     = storage->quant_tensor_descs.data();
+            storage->desc.OutputTensor            = &self.output_tensor_descs[0];
+        };
+    }
     result.FixupPointers();
     return result;
 }
