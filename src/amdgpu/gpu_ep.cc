@@ -138,7 +138,19 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     OrtEp::GetKernelRegistry = [](OrtEp* this_, const OrtKernelRegistry** kernel_registry) noexcept {
         API_CALL_S(ExecutionProvider, this_, GetKernelRegistry, kernel_registry);
     };
-    // TODO: OrtEp::IsConcurrentRunSupported = []
+    if (ort_version_supported >= 24) {
+        OrtEp::IsConcurrentRunSupported = [](OrtEp* ep, bool* supported) noexcept -> OrtStatus* {
+            const auto& self = *static_cast<ExecutionProvider*>(ep);
+            auto* backend = self.backend_ep_;
+            if (backend->ort_version_supported >= 24 && backend->IsConcurrentRunSupported) {
+                return backend->IsConcurrentRunSupported(backend, supported);
+            }
+            // Legacy HIP models share a mutable output allocator and scratch
+            // between runs of one session. Let ORT serialize that session.
+            *supported = self.backend_ != BackendForProfile(Profile::Hip);
+            return nullptr;
+        };
+    }
 
     std::string lowercase{ep_name_};
     std::transform(lowercase.begin(), lowercase.end(), lowercase.begin(), ::tolower);
