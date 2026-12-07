@@ -484,11 +484,17 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
                     OrtKeyValuePairs* ep_opts = nullptr;
                     ort_api.CreateKeyValuePairs(&ep_opts);
                     if (!target_arch.empty()) ort_api.AddKeyValuePair(ep_opts, "target_architecture", target_arch.c_str());
-                    RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
-                        amd::VendorId, 0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info_));
+                    auto& info = memory_info_.try_emplace(
+                        std::make_pair(0, OrtDeviceMemoryType_DEFAULT), nullptr).first->second;
+                    if (!info) {
+                        OrtMemoryInfo* raw{};
+                        RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
+                            amd::VendorId, 0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &raw));
+                        info = Ort::MemoryInfo{raw};
+                    }
                     OrtEpDevice* vep = nullptr;
                     if (ep_api.CreateEpDevice(this, virtual_device_, nullptr, ep_opts, &vep) == nullptr && vep != nullptr) {
-                        ep_api.EpDevice_AddAllocatorInfo(vep, gpu_memory_info_);
+                        ep_api.EpDevice_AddAllocatorInfo(vep, info);
                         ep_devices[num_ep_devices++] = vep;
                     }
                     ort_api.ReleaseKeyValuePairs(ep_opts);
