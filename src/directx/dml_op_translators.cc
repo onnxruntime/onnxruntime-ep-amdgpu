@@ -5263,7 +5263,14 @@ static std::optional<TranslatedOp> TranslateQuantizeLinear(
     // adjacent convs. Prefer the legacy op for per-tensor/per-axis quantization
     // (block_size == 0, the only quantization the ELEMENT_WISE op represents); use the
     // newer op only for block (multi-dim) quantization, which the legacy op can't express.
-    const bool use_legacy = (q_block == 0);
+    // EXCEPTION: the legacy op does not support INT4/UINT4 output and faults the GPU
+    // (device-removed) rather than returning a clean validation error when given one —
+    // same class of gap as the UINT4 rejection already noted elsewhere in this file
+    // (see the MatMulNBits/Gemm int4-weight workaround below). Always use the newer
+    // DML_OPERATOR_QUANTIZE for int4/uint4 output, even at block_size == 0; it is already
+    // proven bit-exact for int4/uint4 (WS3, 2026-11-13).
+    const bool use_legacy = (q_block == 0) &&
+        out_dtype != DML_TENSOR_DATA_TYPE_INT4 && out_dtype != DML_TENSOR_DATA_TYPE_UINT4;
 
     // Scale/ZeroPoint shape convention differs between the two DML ops: the legacy
     // ELEMENT_WISE_(DE)QUANTIZE_LINEAR needs them broadcast to the input shape (see
@@ -5372,7 +5379,10 @@ static std::optional<TranslatedOp> TranslateDequantizeLinear(
     // quantization so DML's quantized-Conv/MatMul metacommand fusion matches (see
     // TranslateQuantizeLinear); use the newer DML_OPERATOR_DEQUANTIZE only for block
     // (multi-dim) quantization, which the legacy op cannot represent.
-    const bool use_legacy = (dq_block == 0);
+    // EXCEPTION: same INT4/UINT4 gate as TranslateQuantizeLinear — the legacy op faults
+    // the GPU (device-removed) on sub-byte input, instead of a clean validation error.
+    const bool use_legacy = (dq_block == 0) &&
+        x_info->data_type != DML_TENSOR_DATA_TYPE_INT4 && x_info->data_type != DML_TENSOR_DATA_TYPE_UINT4;
 
     // Legacy op requires Scale/ZeroPoint broadcast to the input shape; the newer op takes
     // the compact scale as-is. See BroadcastQuantParamToInput / TranslateQuantizeLinear.
