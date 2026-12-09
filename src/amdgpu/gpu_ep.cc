@@ -14,6 +14,9 @@
 #include "hip/utils.h"           // hipGetDeviceProperties for ASIC-based backend routing
 #include "common/env_var.h"      // ParseEnvironmentVariableWithDefault (routing trace)
 
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -68,10 +71,41 @@ telemetry::Backend BackendForProfile(Profile profile) noexcept {
     }
 }
 
+// HIP ordinal of the adapter whose LUID matches the device's "LUID" metadata; 0 when the device is
+// null, carries no LUID, or HIP does not list it. HIP and DXGI can enumerate adapters in different
+// orders, so the DXGI adapter number is not a HIP ordinal.
+int HipDeviceFor(const OrtHardwareDevice* device) noexcept {
+    if (device == nullptr) {
+        return 0;
+    }
+    const char* luid_str = Ort::ConstHardwareDevice{device}.Metadata().GetValue("LUID");
+    if (luid_str == nullptr) {
+        return 0;
+    }
+    const uint64_t luid = std::strtoull(luid_str, nullptr, 10);
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess) {
+        return 0;
+    }
+    for (int i = 0; i < count; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+            continue;
+        }
+        uint64_t hip_luid = 0;
+        std::memcpy(&hip_luid, prop.luid, sizeof(hip_luid));
+        if (hip_luid == luid) {
+            return i;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view ep_name,
-        const Ort::ConstSessionOptions& session_options, const OrtLogger* logger)
+        gsl::span<const OrtHardwareDevice* const> devices, const Ort::ConstSessionOptions& session_options,
+        const OrtLogger* logger)
     : OrtEp{NegotiatedOrtApiVersion()},
       ApiPtrs{factory.ort_api, factory.ep_api, factory.model_editor_api},
       factory_{factory}, ep_name_{ep_name}, logger_{logger}
@@ -180,7 +214,9 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     const auto route_by_heuristic = [&]() -> Profile {
         const bool trace = ParseEnvironmentVariableWithDefault<bool>("ORT_AMDGPU_TRACE_ROUTING", false);
         hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, info.device_id.value_or(0)) != hipSuccess) {
+        // With several selected devices the backend picks the one it runs on; route by the first.
+        const int routing_device = HipDeviceFor(devices.empty() ? nullptr : devices.front());
+        if (hipGetDeviceProperties(&prop, info.device_id.value_or(routing_device)) != hipSuccess) {
             if (trace) {
                 std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> MIGraphX (default)"
                           << std::endl;
@@ -228,7 +264,7 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
             }
             THROW_IF_ERROR(ort_api.AddSessionConfigEntry(local_session_options, key.c_str(), value.c_str()));
         }
-        THROW_IF_ERROR(factory.CreateHipBackend(local_session_options, logger, backend_ep_));
+        THROW_IF_ERROR(factory.CreateHipBackend(devices, local_session_options, logger, backend_ep_));
     };
 
 #ifdef USE_MIGRAPHX

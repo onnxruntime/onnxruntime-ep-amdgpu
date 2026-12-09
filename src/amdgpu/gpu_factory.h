@@ -41,13 +41,17 @@ struct ProviderFactory : OrtEpFactory, ApiPtrs {
     }
 #endif
 
-    Ort::Status CreateHipBackend(const OrtSessionOptions* session_options, const OrtLogger* logger, OrtEp*& ep) {
+    // devices are the hardware devices selected for the AMDGPU EP; the backend picks among them.
+    Ort::Status CreateHipBackend(gsl::span<const OrtHardwareDevice* const> devices,
+        const OrtSessionOptions* session_options, const OrtLogger* logger, OrtEp*& ep) {
         // null when not built with hip support.
         if (hip_ep_factory_ == nullptr) {
             return MAKE_STATUS(ORT_FAIL,
                 "hip backend requested (profile=hip), but the AMDGPU EP was not built with hip support");
         }
-        RETURN_IF_ERROR(hip_ep_factory_->CreateEp(hip_ep_factory_, nullptr, nullptr, 0, session_options, logger, &ep));
+        const std::vector<const OrtKeyValuePairs*> ep_metadata(devices.size(), nullptr);
+        RETURN_IF_ERROR(hip_ep_factory_->CreateEp(hip_ep_factory_, devices.data(), ep_metadata.data(),
+            devices.size(), session_options, logger, &ep));
         backend_ep_factory_ = hip_ep_factory_;
         return STATUS_OK;
     }
