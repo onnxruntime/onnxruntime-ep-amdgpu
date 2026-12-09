@@ -7,11 +7,16 @@
 #include "gpu_ep.h"
 
 #include "gpu_options.h"
+#ifdef USE_MIGRAPHX
 #include "mgx_options.h"
+#endif
 #include "gpu_routing_policy.h"  // select_backend, model_arch_hash, is_webnn
 #include "hip/utils.h"           // hipGetDeviceProperties for ASIC-based backend routing
 #include "common/env_var.h"      // ParseEnvironmentVariableWithDefault (routing trace)
 
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -66,10 +71,41 @@ telemetry::Backend BackendForProfile(Profile profile) noexcept {
     }
 }
 
+// HIP ordinal of the adapter whose LUID matches the device's "LUID" metadata; 0 when the device is
+// null, carries no LUID, or HIP does not list it. HIP and DXGI can enumerate adapters in different
+// orders, so the DXGI adapter number is not a HIP ordinal.
+int HipDeviceFor(const OrtHardwareDevice* device) noexcept {
+    if (device == nullptr) {
+        return 0;
+    }
+    const char* luid_str = Ort::ConstHardwareDevice{device}.Metadata().GetValue("LUID");
+    if (luid_str == nullptr) {
+        return 0;
+    }
+    const uint64_t luid = std::strtoull(luid_str, nullptr, 10);
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess) {
+        return 0;
+    }
+    for (int i = 0; i < count; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+            continue;
+        }
+        uint64_t hip_luid = 0;
+        std::memcpy(&hip_luid, prop.luid, sizeof(hip_luid));
+        if (hip_luid == luid) {
+            return i;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view ep_name,
-        const Ort::ConstSessionOptions& session_options, const OrtLogger* logger)
+        gsl::span<const OrtHardwareDevice* const> devices, const Ort::ConstSessionOptions& session_options,
+        const OrtLogger* logger)
     : OrtEp{NegotiatedOrtApiVersion()},
       ApiPtrs{factory.ort_api, factory.ep_api, factory.model_editor_api},
       factory_{factory}, ep_name_{ep_name}, logger_{logger}
@@ -178,7 +214,9 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     const auto route_by_heuristic = [&]() -> Profile {
         const bool trace = ParseEnvironmentVariableWithDefault<bool>("ORT_AMDGPU_TRACE_ROUTING", false);
         hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, info.device_id.value_or(0)) != hipSuccess) {
+        // With several selected devices the backend picks the one it runs on; route by the first.
+        const int routing_device = HipDeviceFor(devices.empty() ? nullptr : devices.front());
+        if (hipGetDeviceProperties(&prop, info.device_id.value_or(routing_device)) != hipSuccess) {
             if (trace) {
                 std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> MIGraphX (default)"
                           << std::endl;
@@ -226,9 +264,10 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
             }
             THROW_IF_ERROR(ort_api.AddSessionConfigEntry(local_session_options, key.c_str(), value.c_str()));
         }
-        THROW_IF_ERROR(factory.CreateHipBackend(local_session_options, logger, backend_ep_));
+        THROW_IF_ERROR(factory.CreateHipBackend(devices, local_session_options, logger, backend_ep_));
     };
 
+#ifdef USE_MIGRAPHX
     const auto create_migraphx_backend = [&] {
         const auto get_name = [](const std::string_view sv) {
             return std::string{"ep."}.append(kMIGraphXBackend).append(".").append(sv);
@@ -326,31 +365,32 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         }
         THROW_IF_ERROR(factory.CreateMIGraphXBackend(local_session_options, logger, backend_ep_));
     };
+#endif
 
     // Explicit profile is honored; Auto/Optimized derives from (ASIC, model_arch). select_backend()
     // (inside route_by_heuristic) applies both, so the result covers every profile value.
     const Profile effective = route_by_heuristic();
     backend_ = BackendForProfile(effective);
 
-#ifdef USE_DML
-    if (effective == Profile::Eager) {
-        create_directx_backend();
-    } else if (effective == Profile::DirectX) {
-        create_directx_backend();
-    } else if (effective == Profile::MIGraphX) {
-        create_migraphx_backend();
-    } else if (effective == Profile::Hip) {
+    const auto create_selected_rocm_backend = [&] {
+#ifdef USE_MIGRAPHX
+      if (effective == Profile::Hip) {
         create_hip_backend();
-    } else {
+      } else {
         create_migraphx_backend();
+      }
+#else
+      create_hip_backend();
+#endif
+    };
+#ifdef USE_DML
+    if (effective == Profile::Eager || effective == Profile::DirectX) {
+      create_directx_backend();
+    } else {
+      create_selected_rocm_backend();
     }
 #else
-    // DirectML not built (e.g. Linux): DirectML/Eager profiles fall back to MIGraphX.
-    if (effective == Profile::Hip) {
-        create_hip_backend();
-    } else {
-        create_migraphx_backend();
-    }
+    create_selected_rocm_backend();
 #endif
     // Capture per-EP now: the shared factory_ backend field is overwritten by a later
     // umbrella EP (different backend). See PR for the cross-backend UAF details.

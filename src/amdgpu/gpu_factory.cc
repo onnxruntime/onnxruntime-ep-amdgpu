@@ -53,7 +53,9 @@ namespace {
 #ifdef USE_DML
 constexpr auto directmlBackend{LIBRARY_PREFIX ORT_TSTR("directx-backend") LIBRARY_SUFFIX};
 #endif
+#ifdef USE_MIGRAPHX
 constexpr auto migraphxBackend{LIBRARY_PREFIX ORT_TSTR("migraphx-backend") LIBRARY_SUFFIX};
+#endif
 constexpr auto hipBackend{LIBRARY_PREFIX ORT_TSTR("hip-backend") LIBRARY_SUFFIX};
 
 // One amdgpu-ep.dll can be registered under several EP names (the WinML package advertises
@@ -228,6 +230,7 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
     ::SetEnvironmentVariableA("MIGRAPHX_SHARE_LITERALS", "1");
 #endif
 
+#ifdef USE_MIGRAPHX
     THROW_IF_ERROR(LoadDynamicLibrary(migraphxBackend, &mgx_backend_));
     THROW_IF_ERROR(GetSymbolFromLibrary(mgx_backend_,
         "ReleaseEpFactory", reinterpret_cast<void**>(&mgx_release_ep_factory_)));
@@ -244,6 +247,7 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
 
     THROW_IF_ERROR(mgx_create_ep_factories(kMIGraphXBackend, ort_api_base, default_logger,
         &mgx_ep_factory_, 1, &factories_created));
+#endif
 
     // hip (morphizen) backend: optional, only present when built with USE_HIP.
 #ifdef USE_HIP
@@ -273,14 +277,10 @@ ProviderFactory::~ProviderFactory() {
     // backend factory methods — both would crash if the DLL is already unloaded.
     // Session-owned resources (DmlBucketizedBufferAllocator etc.) are already released
     // by the time the factory is destroyed since sessions are destroyed first.
-    gpu_allocator_.reset();
-    pinned_allocator_.reset();
+    allocators_.clear();
 
-    if (gpu_memory_info_) {
-        ort_api.ReleaseMemoryInfo(gpu_memory_info_);
-    }
-    if (pinned_memory_info_) {
-        ort_api.ReleaseMemoryInfo(pinned_memory_info_);
+    for (OrtMemoryInfo* memory_info : memory_infos_) {
+        ort_api.ReleaseMemoryInfo(memory_info);
     }
 #ifdef USE_DML
     if (dml_ep_factory_ != nullptr && dml_release_ep_factory_ != nullptr) {
@@ -293,6 +293,7 @@ ProviderFactory::~ProviderFactory() {
         /* TODO: log failure while unloading DirectML EP library */
     }
 #endif
+#ifdef USE_MIGRAPHX
     if (mgx_ep_factory_ != nullptr && mgx_release_ep_factory_ != nullptr) {
         if (OrtStatus* status = mgx_release_ep_factory_(mgx_ep_factory_)) {
             ort_api.ReleaseStatus(status);
@@ -302,6 +303,7 @@ ProviderFactory::~ProviderFactory() {
     if (!UnloadDynamicLibrary(mgx_backend_).IsOK()) {
         /* TODO: log failure while unloading MIGraphX EP library */
     }
+#endif
     if (hip_ep_factory_ != nullptr && hip_release_ep_factory_ != nullptr) {
         if (OrtStatus* status = hip_release_ep_factory_(hip_ep_factory_)) {
             ort_api.ReleaseStatus(status);
@@ -346,17 +348,19 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
             }
 
             // amdgpu-ep owns these memory info objects for the factory lifetime.
-            // The Allocator wrapper's Info() returns gpu_memory_info_, ensuring that
-            // ORT's plan locations and allocator map keys resolve to the same OrtDevice.
-            // Note: gpu_memory_info_ and pinned_memory_info_ are overwritten on each
-            // iteration, so only the last matched device is retained. This is acceptable
-            // for the common single-GPU case; multi-GPU support would require a per-device map.
+            // The Allocator wrapper's Info() returns the memory info it was created for,
+            // ensuring that ORT's plan locations and allocator map keys resolve to the same
+            // OrtDevice.
+            OrtMemoryInfo* gpu_memory_info{};
             RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
-                amd::VendorId, device_index, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info_));
-            RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, gpu_memory_info_));
+                amd::VendorId, device_index, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info));
+            memory_infos_.push_back(gpu_memory_info);
+            RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, gpu_memory_info));
+            OrtMemoryInfo* pinned_memory_info{};
             RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("pinned", OrtMemoryInfoDeviceType_GPU,
-                amd::VendorId, device_index, OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator, &pinned_memory_info_));
-            RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, pinned_memory_info_));
+                amd::VendorId, device_index, OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator, &pinned_memory_info));
+            memory_infos_.push_back(pinned_memory_info);
+            RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, pinned_memory_info));
             ep_devices[num_ep_devices++] = ep_device.release();
         }
     }
@@ -367,12 +371,7 @@ Ort::Status ProviderFactory::CreateEp(gsl::span<const OrtHardwareDevice* const> 
     gsl::span<const OrtKeyValuePairs* const> /* ep_metadata */,
     const Ort::ConstSessionOptions& session_options, const OrtLogger* logger, OrtEp* &ep)
 try {
-    ep = nullptr;
-    if (devices.size() > 1) {
-        return MAKE_STATUS(ORT_INVALID_ARGUMENT, "only supports selection for a single device");
-    }
-
-    ep = std::make_unique<ExecutionProvider>(*this, ep_name_, session_options, logger).release();
+    ep = std::make_unique<ExecutionProvider>(*this, ep_name_, devices, session_options, logger).release();
     return STATUS_OK;
 } catch (const Ort::Exception& e) {
     return Ort::Status{e};
@@ -400,33 +399,28 @@ Ort::Status ProviderFactory::CreateAllocator(const OrtMemoryInfo* memory_info,
     // returns the amdgpu-owned memory_info_ pointer, so ORT's allocator map key
     // resolves to the same OrtDevice as the plan location.
     //
-    // One wrapper per device memory type: ORT registers a separate shared
-    // allocator for the default and host-accessible memory infos and unregisters
-    // them by the device each allocator's Info() reports. Returning a single
-    // wrapper for both would report only the default device, leaving the pinned
-    // shared allocator unmatched at unload -> use-after-free on this factory
-    // during teardown. Both wrappers still delegate to the selected backend, so
-    // backend virtualization / dynamic switching is unaffected.
-    const auto mem_type = Ort::ConstMemoryInfo{memory_info}.GetDeviceMemoryType();
-    std::unique_ptr<Allocator>* slot = nullptr;
-    if (mem_type == OrtDeviceMemoryType_DEFAULT) {
-        slot = &gpu_allocator_;
-    } else if (mem_type == OrtDeviceMemoryType_HOST_ACCESSIBLE) {
-        slot = &pinned_allocator_;
-    } else {
+    // One wrapper per (device memory type, device id): ORT registers a separate
+    // shared allocator for every memory info of every OrtEpDevice, rejects an
+    // allocator it has already registered, and unregisters them by the device each
+    // allocator's Info() reports. All wrappers still delegate to the selected
+    // backend, so backend virtualization / dynamic switching is unaffected.
+    const Ort::ConstMemoryInfo info{memory_info};
+    const auto mem_type = info.GetDeviceMemoryType();
+    if (mem_type != OrtDeviceMemoryType_DEFAULT && mem_type != OrtDeviceMemoryType_HOST_ACCESSIBLE) {
         return MAKE_STATUS(ORT_INVALID_ARGUMENT, "unsupported device memory type");
     }
 
-    if (*slot == nullptr) {
-        *slot = std::make_unique<Allocator>(*this, memory_info, allocator_options);
+    auto& slot = allocators_[{mem_type, info.GetDeviceId()}];
+    if (slot == nullptr) {
+        slot = std::make_unique<Allocator>(*this, memory_info, allocator_options);
     }
-    *allocator = slot->get();
+    *allocator = slot.get();
     return STATUS_OK;
 }
 
 void ProviderFactory::ReleaseAllocator(OrtAllocator*) const {
-    // no-op — the allocators are owned by the factory (gpu_allocator_ /
-    // pinned_allocator_) and shared across sessions.
+    // no-op — the allocators are owned by the factory (allocators_) and shared
+    // across sessions.
 }
 
 Ort::Status ProviderFactory::CreateDataTransfer(OrtDataTransferImpl** data_transfer) {
