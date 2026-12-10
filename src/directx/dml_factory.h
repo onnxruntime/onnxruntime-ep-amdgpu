@@ -8,6 +8,11 @@
 #include "dml_data_transfer.h"
 #include "dml_ep.h"
 #include "dml_host_accessible_allocator.h"
+#include "cpu_allocator.h"
+
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace dml_ep {
 
@@ -95,6 +100,17 @@ private:
     // allocated in one EP MISSed in the executing EP's map (Reshape E_INVALIDARG). One factory-owned
     // instance (built on the shared d3d12_device) fixes it, mirroring the MIGraphX pinned allocator.
     std::shared_ptr<DmlHostAccessibleAllocator> host_accessible_allocator_;
+
+    // Passthrough CPU allocators served by CreateAllocatorImpl, one per OrtMemoryInfo*. Owned by the
+    // factory because ReleaseAllocatorImpl is a no-op.
+    OrtAllocator* GetFallbackCpuAllocator(const OrtMemoryInfo* memory_info) {
+        std::lock_guard<std::mutex> lock(fallback_cpu_allocators_mutex_);
+        auto& slot = fallback_cpu_allocators_[memory_info];
+        if (!slot) slot = std::make_unique<CpuAllocator>(memory_info);
+        return slot.get();
+    }
+    std::mutex fallback_cpu_allocators_mutex_;
+    std::unordered_map<const OrtMemoryInfo*, std::unique_ptr<CpuAllocator>> fallback_cpu_allocators_;
 
     std::unique_ptr<ExecutionProviderPlugin> m_ep;
     ExecutionProviderPlugin* m_ep_raw = nullptr; // non-owning observer pointer

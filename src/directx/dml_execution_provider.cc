@@ -652,14 +652,21 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
             OrtMemoryInfoDeviceType dst_device_type = ep_api.MemoryDevice_GetDeviceType(dst_device);
 
             onnxruntime::Tensor* dst_tensor = dst_tensors[i]->GetMutable<onnxruntime::Tensor>();
+            onnxruntime::Tensor* src_tensor = const_cast<onnxruntime::Tensor*>(&src_tensors[i]->Get<onnxruntime::Tensor>());
+
+            // CPU-backed HOST_ACCESSIBLE tensors are copied as CPU memory, not decoded as DML allocations.
+            const bool src_cpu_backed = IsCpuBackedHostAccessible(ep_api.MemoryDevice_GetMemoryType(src_device), src_tensor->DataRaw());
+            const bool dst_cpu_backed = IsCpuBackedHostAccessible(ep_api.MemoryDevice_GetMemoryType(dst_device), dst_tensor->DataRaw());
+            if (src_cpu_backed) src_device_type = OrtMemoryInfoDeviceType_CPU;
+            if (dst_cpu_backed) dst_device_type = OrtMemoryInfoDeviceType_CPU;
 
             TensorWrapper destInternal(
-                dst_tensor, IsGpuTensor(*dst_tensor),
+                dst_tensor, !dst_cpu_backed && IsGpuTensor(*dst_tensor),
                 this, true);
 
             TensorWrapper srcInternal(
-                const_cast<onnxruntime::Tensor*>(&src_tensors[i]->Get<onnxruntime::Tensor>()),
-                IsGpuTensor(src_tensors[i]->Get<onnxruntime::Tensor>()),
+                src_tensor,
+                !src_cpu_backed && IsGpuTensor(*src_tensor),
                 this, true);
 
             const size_t dataSizeInBytes = ComputeByteSizeFromTensor(destInternal);
@@ -1130,6 +1137,72 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
     std::shared_ptr<OrtAllocator> PluginDmlExecutionProviderImpl::GetHostAccessibleAllocator()
     {
         return m_hostAccessibleAllocator;  // null when CUSTOM/L0 unsupported -> caller falls back
+    }
+
+    bool PluginDmlExecutionProviderImpl::IsCpuBackedHostAccessible(OrtDeviceMemoryType mem_type, const void* data) const
+    {
+        if (mem_type != OrtDeviceMemoryType_HOST_ACCESSIBLE) {
+            return false;
+        }
+        if (data && m_hostAccessibleAllocator &&
+            m_hostAccessibleAllocator->TryGetResource(const_cast<void*>(data)) != nullptr) {
+            return false;  // genuine CUSTOM/L0 D3D12-backed allocation
+        }
+        return true;
+    }
+
+    ID3D12Resource* PluginDmlExecutionProviderImpl::ResolveBindableResource(const OrtValue* value, uint64_t* out_pooled_id)
+    {
+        if (out_pooled_id) *out_pooled_id = 0;
+        if (!value) return nullptr;
+
+        void* raw = nullptr;
+        if (OrtStatus* st = ort_api.GetTensorMutableData(const_cast<OrtValue*>(value), &raw)) {
+            ort_api.ReleaseStatus(st);
+            return nullptr;
+        }
+        if (!raw) return nullptr;
+
+        const OrtMemoryDevice* device = ep_api.Value_GetMemoryDevice(value);
+        const bool cpu_backed = device != nullptr &&
+            IsCpuBackedHostAccessible(ep_api.MemoryDevice_GetMemoryType(device), raw);
+
+        if (!cpu_backed) {
+            if (out_pooled_id) {
+                *out_pooled_id = TryGetPooledAllocationId(reinterpret_cast<IUnknown*>(raw), /*isInternalOperator=*/false);
+            }
+            return DecodeResource(raw);
+        }
+
+        // CPU-backed input: stage it into a pooled DEFAULT-heap buffer.
+        ORT_TRY
+        {
+            size_t bytes = 0;
+            if (OrtStatus* st = ort_api.GetTensorSizeInBytes(value, &bytes)) {
+                ort_api.ReleaseStatus(st);
+                return nullptr;
+            }
+            Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+            Microsoft::WRL::ComPtr<IUnknown> pooled;
+            if (FAILED(AllocatePooledResource(std::max<size_t>(bytes, 4), AllocatorRoundingMode::Enabled,
+                                              resource.GetAddressOf(), pooled.GetAddressOf()))) {
+                return nullptr;
+            }
+            if (bytes > 0) {
+                m_uploadHeap->BeginUploadToGpu(resource.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               AsByteSpan(raw, bytes));
+            }
+            if (out_pooled_id) {
+                *out_pooled_id = TryGetPooledAllocationId(pooled.Get(), /*isInternalOperator=*/false);
+            }
+            // Keep the buffer alive until the queued GPU work completes.
+            m_context->QueueReference(pooled.Get());
+            return resource.Get();
+        }
+        ORT_CATCH_GENERIC
+        {
+            return nullptr;
+        }
     }
 
     Ort::Status PluginDmlExecutionProviderImpl::OnSessionInitializationEnd()
