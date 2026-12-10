@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <map>
+#include <utility>
+
 #include "gpu_allocator.h"
 #include "gpu_data_transfer.h"
 
@@ -36,13 +39,17 @@ struct ProviderFactory : OrtEpFactory, ApiPtrs {
         return STATUS_OK;
     }
 
-    Ort::Status CreateHipBackend(const OrtSessionOptions* session_options, const OrtLogger* logger, OrtEp*& ep) {
+    // devices are the hardware devices selected for the AMDGPU EP; the backend picks among them.
+    Ort::Status CreateHipBackend(gsl::span<const OrtHardwareDevice* const> devices,
+        const OrtSessionOptions* session_options, const OrtLogger* logger, OrtEp*& ep) {
         // null when not built with hip support.
         if (hip_ep_factory_ == nullptr) {
             return MAKE_STATUS(ORT_FAIL,
                 "hip backend requested (profile=hip), but the AMDGPU EP was not built with hip support");
         }
-        RETURN_IF_ERROR(hip_ep_factory_->CreateEp(hip_ep_factory_, nullptr, nullptr, 0, session_options, logger, &ep));
+        const std::vector<const OrtKeyValuePairs*> ep_metadata(devices.size(), nullptr);
+        RETURN_IF_ERROR(hip_ep_factory_->CreateEp(hip_ep_factory_, devices.data(), ep_metadata.data(),
+            devices.size(), session_options, logger, &ep));
         backend_ep_factory_ = hip_ep_factory_;
         return STATUS_OK;
     }
@@ -136,18 +143,16 @@ private:
 
     OrtHardwareDevice* virtual_device_{};
 
-    // Owned memory infos for the GPU and pinned device slots, registered with OrtEpDevice.
-    // These must outlive the EpDevice objects that reference them.
-    OrtMemoryInfo* gpu_memory_info_{};
-    OrtMemoryInfo* pinned_memory_info_{};
+    // Owned memory infos registered with each OrtEpDevice (a default and a pinned one per
+    // device). These must outlive the EpDevice objects that reference them.
+    std::vector<OrtMemoryInfo*> memory_infos_;
 
-    // One allocator per device memory type. ORT registers a separate shared
-    // allocator per OrtMemoryInfo (default vs host-accessible) and matches them
-    // by the device reported from each allocator's Info(); a single shared
-    // instance would report only one device, leaving the other unmatched at
-    // unload (use-after-free on the factory during teardown).
-    std::unique_ptr<Allocator> gpu_allocator_{};     // OrtDeviceMemoryType_DEFAULT
-    std::unique_ptr<Allocator> pinned_allocator_{};  // OrtDeviceMemoryType_HOST_ACCESSIBLE
+    // One allocator per (device memory type, device id). ORT registers a separate shared
+    // allocator per OrtMemoryInfo and rejects an allocator it has already registered, and it
+    // matches them at unload by the device each allocator's Info() reports; sharing one
+    // instance across memory types or devices leaves the others unmatched (use-after-free on
+    // the factory during teardown).
+    std::map<std::pair<OrtDeviceMemoryType, int>, std::unique_ptr<Allocator>> allocators_;
 };
 
 }  // namespace gpu_ep
