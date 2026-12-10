@@ -329,20 +329,9 @@ ProviderFactory::~ProviderFactory() {
 
     telemetry_writer_.Stop();
 
-    // Destroy members that hold backend function pointers before unloading the DLLs.
-    // ~Allocator calls backend_ep_factory_->ReleaseAllocator and ~DataTransfer calls
-    // backend factory methods — both would crash if the DLL is already unloaded.
-    // Session-owned resources (DmlBucketizedBufferAllocator etc.) are already released
-    // by the time the factory is destroyed since sessions are destroyed first.
-    gpu_allocator_.reset();
-    pinned_allocator_.reset();
+    // Allocator destructors call into backend factories while their DLLs are loaded.
+    shared_allocators_.clear();
 
-    if (gpu_memory_info_) {
-        ort_api.ReleaseMemoryInfo(gpu_memory_info_);
-    }
-    if (pinned_memory_info_) {
-        ort_api.ReleaseMemoryInfo(pinned_memory_info_);
-    }
     // The backend slots release their factories and unload their libraries as members.
 }
 
@@ -418,18 +407,17 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
                 }
             }
 
-            // amdgpu-ep owns these memory info objects for the factory lifetime.
-            // The Allocator wrapper's Info() returns gpu_memory_info_, ensuring that
-            // ORT's plan locations and allocator map keys resolve to the same OrtDevice.
-            // Note: gpu_memory_info_ and pinned_memory_info_ are overwritten on each
-            // iteration, so only the last matched device is retained. This is acceptable
-            // for the common single-GPU case; multi-GPU support would require a per-device map.
-            RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
-                amd::VendorId, device_index, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info_));
-            RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, gpu_memory_info_));
-            RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("pinned", OrtMemoryInfoDeviceType_GPU,
-                amd::VendorId, device_index, OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator, &pinned_memory_info_));
-            RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, pinned_memory_info_));
+            for (const auto type : {OrtDeviceMemoryType_DEFAULT, OrtDeviceMemoryType_HOST_ACCESSIBLE}) {
+                auto& info = memory_info_.try_emplace(std::make_pair(device_index, type), nullptr).first->second;
+                if (!info) {
+                    OrtMemoryInfo* raw{};
+                    RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2(
+                        type == OrtDeviceMemoryType_DEFAULT ? "default" : "pinned",
+                        OrtMemoryInfoDeviceType_GPU, amd::VendorId, device_index, type, 0, OrtDeviceAllocator, &raw));
+                    info = Ort::MemoryInfo{raw};
+                }
+                RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, info));
+            }
             ep_devices[num_ep_devices++] = ep_device.release();
         }
     }
@@ -496,11 +484,17 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
                     OrtKeyValuePairs* ep_opts = nullptr;
                     ort_api.CreateKeyValuePairs(&ep_opts);
                     if (!target_arch.empty()) ort_api.AddKeyValuePair(ep_opts, "target_architecture", target_arch.c_str());
-                    RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
-                        amd::VendorId, 0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info_));
+                    auto& info = memory_info_.try_emplace(
+                        std::make_pair(0, OrtDeviceMemoryType_DEFAULT), nullptr).first->second;
+                    if (!info) {
+                        OrtMemoryInfo* raw{};
+                        RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
+                            amd::VendorId, 0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &raw));
+                        info = Ort::MemoryInfo{raw};
+                    }
                     OrtEpDevice* vep = nullptr;
                     if (ep_api.CreateEpDevice(this, virtual_device_, nullptr, ep_opts, &vep) == nullptr && vep != nullptr) {
-                        ep_api.EpDevice_AddAllocatorInfo(vep, gpu_memory_info_);
+                        ep_api.EpDevice_AddAllocatorInfo(vep, info);
                         ep_devices[num_ep_devices++] = vep;
                     }
                     ort_api.ReleaseKeyValuePairs(ep_opts);
@@ -545,38 +539,23 @@ const char* ProviderFactory::GetVersion() const {
 Ort::Status ProviderFactory::CreateAllocator(const OrtMemoryInfo* memory_info,
     const OrtKeyValuePairs* allocator_options, OrtAllocator** allocator)
 {
-    // The Allocator wrapper owns the amdgpu-ep memory info and lazily delegates
-    // actual allocation to whichever backend is currently selected. Its Info()
-    // returns the amdgpu-owned memory_info_ pointer, so ORT's allocator map key
-    // resolves to the same OrtDevice as the plan location.
-    //
-    // One wrapper per device memory type: ORT registers a separate shared
-    // allocator for the default and host-accessible memory infos and unregisters
-    // them by the device each allocator's Info() reports. Returning a single
-    // wrapper for both would report only the default device, leaving the pinned
-    // shared allocator unmatched at unload -> use-after-free on this factory
-    // during teardown. Both wrappers still delegate to the selected backend, so
-    // backend virtualization / dynamic switching is unaffected.
-    const auto mem_type = Ort::ConstMemoryInfo{memory_info}.GetDeviceMemoryType();
-    std::unique_ptr<Allocator>* slot = nullptr;
-    if (mem_type == OrtDeviceMemoryType_DEFAULT) {
-        slot = &gpu_allocator_;
-    } else if (mem_type == OrtDeviceMemoryType_HOST_ACCESSIBLE) {
-        slot = &pinned_allocator_;
-    } else {
+    const auto type = Ort::ConstMemoryInfo{memory_info}.GetDeviceMemoryType();
+    if (type != OrtDeviceMemoryType_DEFAULT && type != OrtDeviceMemoryType_HOST_ACCESSIBLE) {
         return MAKE_STATUS(ORT_INVALID_ARGUMENT, "unsupported device memory type");
     }
-
-    if (*slot == nullptr) {
-        *slot = std::make_unique<Allocator>(*this, memory_info, allocator_options);
+    const auto id = Ort::ConstMemoryInfo{memory_info}.GetDeviceId();
+    std::lock_guard<std::mutex> lock(allocators_mutex_);
+    auto& slot = shared_allocators_[std::make_pair(id, type)];
+    if (!slot) {
+        slot = std::make_unique<Allocator>(*this, memory_info, allocator_options);
     }
-    *allocator = slot->get();
+    *allocator = slot.get();
     return STATUS_OK;
 }
 
 void ProviderFactory::ReleaseAllocator(OrtAllocator*) const {
-    // no-op — the allocators are owned by the factory (gpu_allocator_ /
-    // pinned_allocator_) and shared across sessions.
+    // Environment allocators live until factory teardown. Session allocators
+    // may have been returned directly by the backend's CreateAllocator.
 }
 
 Ort::Status ProviderFactory::CreateDataTransfer(OrtDataTransferImpl** data_transfer) {

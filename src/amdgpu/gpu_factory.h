@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <map>
+#include <mutex>
+
 #include "gpu_allocator.h"
 #include "gpu_data_transfer.h"
 #include "gpu_info.h"
@@ -122,18 +125,10 @@ private:
 
     OrtHardwareDevice* virtual_device_{};
 
-    // Owned memory infos for the GPU and pinned device slots, registered with OrtEpDevice.
-    // These must outlive the EpDevice objects that reference them.
-    OrtMemoryInfo* gpu_memory_info_{};
-    OrtMemoryInfo* pinned_memory_info_{};
-
-    // One allocator per device memory type. ORT registers a separate shared
-    // allocator per OrtMemoryInfo (default vs host-accessible) and matches them
-    // by the device reported from each allocator's Info(); a single shared
-    // instance would report only one device, leaving the other unmatched at
-    // unload (use-after-free on the factory during teardown).
-    std::unique_ptr<Allocator> gpu_allocator_{};     // OrtDeviceMemoryType_DEFAULT
-    std::unique_ptr<Allocator> pinned_allocator_{};  // OrtDeviceMemoryType_HOST_ACCESSIBLE
+    // OrtEpDevice borrows these descriptors for its lifetime.
+    std::map<std::pair<int, OrtDeviceMemoryType>, Ort::MemoryInfo> memory_info_;
+    std::map<std::pair<int, OrtDeviceMemoryType>, std::unique_ptr<Allocator>> shared_allocators_;
+    std::mutex allocators_mutex_;
 };
 
 }  // namespace gpu_ep
