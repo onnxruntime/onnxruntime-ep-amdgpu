@@ -216,11 +216,12 @@ namespace dml_ep {
         // Host-accessible (CPU-writable, CUSTOM/L0 system-memory) allocator for decode inputs.
         std::shared_ptr<OrtAllocator> GetHostAccessibleAllocator();
 
-        // True when a HOST_ACCESSIBLE tensor is plain CPU memory, i.e. not owned by the CUSTOM/L0
-        // host-accessible allocator. The AMDGPU umbrella always advertises "pinned" memory; while
-        // host-accessible is disabled here, CreateAllocatorImpl serves it with a CpuAllocator (OGA >= 0.20
-        // allocates input_ids/attention_mask from it). Such pointers must not be decoded as
-        // PluginDmlAllocationInfo*.
+        // True when a HOST_ACCESSIBLE tensor is plain CPU memory. The AMDGPU umbrella always advertises
+        // "pinned" memory, and depending on which allocator served it a HOST_ACCESSIBLE tensor is either a
+        // CUSTOM/L0 allocation, a DEFAULT-heap PluginDmlAllocationInfo handle (EP-level CreateAllocator
+        // fallback), or plain CPU memory (factory CreateAllocatorImpl CpuAllocator while host-accessible is
+        // disabled; OGA >= 0.20 allocates input_ids/attention_mask from it). Only the last must not be
+        // decoded as a PluginDmlAllocationInfo*.
         bool IsCpuBackedHostAccessible(OrtDeviceMemoryType mem_type, const void* data) const;
 
         // Resolve the D3D12 buffer to bind for a fused-kernel OrtValue: DecodeResource() on its allocation

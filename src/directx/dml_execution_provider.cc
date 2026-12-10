@@ -1144,9 +1144,15 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
         if (mem_type != OrtDeviceMemoryType_HOST_ACCESSIBLE) {
             return false;
         }
-        if (data && m_hostAccessibleAllocator &&
+        if (!data) {
+            return true;  // nothing to decode
+        }
+        if (m_hostAccessibleAllocator &&
             m_hostAccessibleAllocator->TryGetResource(const_cast<void*>(data)) != nullptr) {
             return false;  // genuine CUSTOM/L0 D3D12-backed allocation
+        }
+        if (PluginDmlAllocationInfo::IsLive(data)) {
+            return false;  // DEFAULT-heap handle served for HOST_ACCESSIBLE (EP-level CreateAllocator fallback)
         }
         return true;
     }
