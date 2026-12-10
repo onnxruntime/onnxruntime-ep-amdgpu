@@ -470,17 +470,9 @@ static OrtStatus* ORT_API_CALL FullGraph_Compute(
     std::vector<uint64_t> output_alloc_ids(state->num_outputs, 0);
 
     // Resolve an OrtValue to its D3D12 resource, optionally also returning the pooled
-    // allocation ID (for reuse dirty-testing). The handle from GetTensorMutableData is
-    // the same opaque device-allocation pointer both DecodeResource and
-    // TryGetPooledAllocationId consume. On the static path (the only reuse path) inputs
-    // are always device allocations, never host-accessible mapped pointers.
+    // allocation ID (for reuse dirty-testing). See ResolveBindableResource.
     auto get_resource_id = [&](const OrtValue* value, uint64_t* out_id) -> ID3D12Resource* {
-        void* raw = nullptr;
-        OrtStatus* st = api.GetTensorMutableData(const_cast<OrtValue*>(value), &raw);
-        if (st || !raw) { if (st) api.ReleaseStatus(st); return nullptr; }
-        if (out_id) *out_id = state->provider->TryGetPooledAllocationId(
-            reinterpret_cast<IUnknown*>(raw), /*isInternalOperator=*/false);
-        return state->provider->DecodeResource(raw);
+        return state->provider->ResolveBindableResource(value, out_id);
     };
     auto get_resource = [&](const OrtValue* value) -> ID3D12Resource* {
         return get_resource_id(value, nullptr);

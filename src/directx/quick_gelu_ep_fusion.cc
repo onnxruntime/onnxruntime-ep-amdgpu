@@ -358,10 +358,7 @@ static OrtStatus* ORT_API_CALL QuickGelu_Compute(
 
     // Helper: translate OrtValue GPU allocation to ID3D12Resource*.
     auto get_resource = [&](const OrtValue* value) -> ID3D12Resource* {
-        void* raw = nullptr;
-        OrtStatus* st = api.GetTensorMutableData(const_cast<OrtValue*>(value), &raw);
-        if (st || !raw) { if (st) api.ReleaseStatus(st); return nullptr; }
-        return state->provider->DecodeResource(raw);
+        return state->provider->ResolveBindableResource(value);
     };
 
     ID3D12Resource* input_resource  = get_resource(input_value);

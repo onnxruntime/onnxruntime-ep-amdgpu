@@ -1086,10 +1086,7 @@ static OrtStatus* ORT_API_CALL FusedMatMul_Compute(
         return nullptr;
 
     auto get_resource = [&](const OrtValue* value) -> ID3D12Resource* {
-        void* raw = nullptr;
-        OrtStatus* st = api.GetTensorMutableData(const_cast<OrtValue*>(value), &raw);
-        if (st || !raw) { if (st) api.ReleaseStatus(st); return nullptr; }
-        return state->provider->DecodeResource(raw);
+        return state->provider->ResolveBindableResource(value);
     };
 
     ID3D12Resource* a_resource = (state->initializer_side == 0)
