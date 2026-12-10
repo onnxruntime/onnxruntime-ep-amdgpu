@@ -57,12 +57,13 @@ std::shared_ptr<PluginDmlExecutionProviderImpl> DMLDataTransfer::ResolveOwningPr
         if (!value) return nullptr;
         const OrtMemoryDevice* dev = ep_api.Value_GetMemoryDevice(value);
         if (!dev || ep_api.MemoryDevice_GetDeviceType(dev) != OrtMemoryInfoDeviceType_GPU) return nullptr;
-        // HOST_ACCESSIBLE data pointers are CPU addresses, never PluginDmlAllocationInfo handles.
-        if (ep_api.MemoryDevice_GetMemoryType(dev) == OrtDeviceMemoryType_HOST_ACCESSIBLE) return nullptr;
         // For a GPU tensor, the data pointer IS the PluginDmlAllocationInfo* handle (DecodeDataHandle
         // only static_casts it). Its GetOwner() is the allocator that made it.
         void* data = nullptr;
         if (ort_api.GetTensorMutableData(const_cast<OrtValue*>(value), &data) != nullptr || !data) return nullptr;
+        // A HOST_ACCESSIBLE tensor may instead hold a raw CPU pointer; only decode live handles.
+        if (ep_api.MemoryDevice_GetMemoryType(dev) == OrtDeviceMemoryType_HOST_ACCESSIBLE &&
+            !PluginDmlAllocationInfo::IsLive(data)) return nullptr;
         return static_cast<PluginDmlAllocationInfo*>(data)->GetOwner();
     };
 

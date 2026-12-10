@@ -5,9 +5,51 @@
 
 #include "common/ort_api_version.h"
 
+#include <atomic>
+#include <mutex>
+#include <unordered_set>
+
 namespace dml_ep {
 
+namespace {
+// Set once the registry has been destroyed at DLL unload; constant-initialized and trivially
+// destructible so it stays valid for any allocation info released after static destruction.
+std::atomic<bool> s_liveRegistryDestroyed{false};
+
+struct LiveAllocationRegistry {
+    std::mutex mutex;
+    std::unordered_set<const void*> live;
+    ~LiveAllocationRegistry() { s_liveRegistryDestroyed.store(true); }
+};
+
+LiveAllocationRegistry& GetLiveRegistry() {
+    static LiveAllocationRegistry registry;
+    return registry;
+}
+}  // namespace
+
+void PluginDmlAllocationInfo::RegisterLive(const PluginDmlAllocationInfo* p) {
+    auto& registry = GetLiveRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.live.insert(p);
+}
+
+void PluginDmlAllocationInfo::UnregisterLive(const PluginDmlAllocationInfo* p) {
+    if (s_liveRegistryDestroyed.load()) return;
+    auto& registry = GetLiveRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.live.erase(p);
+}
+
+bool PluginDmlAllocationInfo::IsLive(const void* p) {
+    if (!p || s_liveRegistryDestroyed.load()) return false;
+    auto& registry = GetLiveRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    return registry.live.count(p) != 0;
+}
+
 PluginDmlAllocationInfo::~PluginDmlAllocationInfo() {
+    UnregisterLive(this);
     if (m_owner) {
         m_owner->FreeResource(this, m_pooledResourceId);
     }
