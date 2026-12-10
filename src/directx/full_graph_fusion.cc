@@ -1804,7 +1804,6 @@ private:
     std::unordered_map<std::string, std::pair<size_t, size_t>> value_producer;
     std::unordered_map<std::string, std::string> graph_input_aliases;
     std::unordered_set<std::string> consumed_initializer_names;
-    std::unordered_set<std::string> dml_consumed_names;
     std::vector<bool> node_is_live;
 
     ComPtr<IDMLDevice> dml_device;
@@ -1876,6 +1875,73 @@ OrtNodeComputeInfo* FullGraphFusion::Compile(
 // FullGraphCompiler Step implementations (verbatim moves from the original
 // inline Compile body).
 // ---------------------------------------------------------------------------
+
+// Shared dead-node strip for both compile paths (static TranslateNodes + deferred
+// CompileFromSnapshot). Mark-and-sweep refcount: pin each node once per consumer edge
+// (per occurrence, so a fan-out tensor pins its producer once per consumer) and once per
+// graph output it produces; zero-pin nodes seed a work queue whose processing decrements
+// input producers and cascades. A shared producer therefore stays live until ALL its
+// consumers die (or it is a graph output). Translation-time-only inputs (e.g. Clip's
+// min/max) are excluded because wired_inputs uses the same input-count limits as edge wiring.
+static std::vector<bool> StripDeadNodes(
+    const std::vector<CompiledNode>& compiled_nodes,
+    const std::unordered_map<std::string, std::pair<size_t, size_t>>& value_producer,
+    const std::unordered_map<std::string, std::string>& graph_input_aliases,
+    const std::unordered_map<std::string, size_t>& graph_output_map)
+{
+    std::vector<bool> node_is_live(compiled_nodes.size(), true);
+
+    // Wired input names per node — the exact references the cascade decrements on death.
+    std::vector<std::vector<std::string>> wired_inputs(compiled_nodes.size());
+    for (size_t i = 0; i < compiled_nodes.size(); ++i) {
+        const auto& cn = compiled_nodes[i];
+        size_t num_primary_inputs = cn.translated->primary_input_count.value_or(
+            cn.translated->input_tensors.size());
+        for (size_t s = 0; s < cn.input_names.size() && s < num_primary_inputs; ++s) {
+            size_t name_idx = cn.translated->input_name_reorder.empty()
+                ? s : cn.translated->input_name_reorder[s];
+            if (name_idx < cn.input_names.size())
+                wired_inputs[i].push_back(cn.input_names[name_idx]);
+        }
+        for (const auto& sn : cn.translated->sub_nodes)
+            for (const auto& [onnx_idx, _] : sn.graph_inputs)
+                if (onnx_idx < cn.input_names.size())
+                    wired_inputs[i].push_back(cn.input_names[onnx_idx]);
+    }
+
+    // One pin per consumer edge (per occurrence) plus one per graph output produced.
+    std::vector<size_t> refcount(compiled_nodes.size(), 0);
+    for (size_t i = 0; i < compiled_nodes.size(); ++i)
+        for (const auto& inp_name : wired_inputs[i]) {
+            auto it = value_producer.find(inp_name);
+            if (it != value_producer.end()) ++refcount[it->second.first];
+        }
+    for (const auto& [name, _] : graph_output_map) {
+        std::string resolved = name;
+        while (graph_input_aliases.count(resolved))
+            resolved = graph_input_aliases.at(resolved);
+        auto it = value_producer.find(resolved);
+        if (it != value_producer.end()) ++refcount[it->second.first];
+    }
+
+    std::vector<size_t> dead_queue;
+    for (size_t i = 0; i < compiled_nodes.size(); ++i)
+        if (refcount[i] == 0) dead_queue.push_back(i);
+    for (size_t qi = 0; qi < dead_queue.size(); ++qi) {
+        size_t di = dead_queue[qi];
+        node_is_live[di] = false;
+        DML_PERF_LOG("[Compile] dead node: compiled_nodes[", di, "] op=", compiled_nodes[di].op_type, "\n");
+        for (const auto& inp_name : wired_inputs[di]) {
+            auto it = value_producer.find(inp_name);
+            if (it != value_producer.end()) {
+                size_t prod_idx = it->second.first;
+                if (node_is_live[prod_idx] && --refcount[prod_idx] == 0)
+                    dead_queue.push_back(prod_idx);
+            }
+        }
+    }
+    return node_is_live;
+}
 
 bool FullGraphCompiler::TranslateNodes()
 {
@@ -1996,7 +2062,6 @@ bool FullGraphCompiler::TranslateNodes()
                 ? s : translated_ptr->input_name_reorder[s];
             if (name_idx >= input_names.size()) continue;
             const auto& in_name = input_names[name_idx];
-            dml_consumed_names.insert(in_name);
             auto init_name = ResolveToInitializer(in_name, graph_input_aliases, subgraph.all_initializers);
             if (!init_name.empty())
                 consumed_initializer_names.insert(init_name);
@@ -2004,7 +2069,6 @@ bool FullGraphCompiler::TranslateNodes()
         for (const auto& sn : translated_ptr->sub_nodes) {
             for (const auto& [onnx_idx, _] : sn.graph_inputs) {
                 if (onnx_idx < input_names.size()) {
-                    dml_consumed_names.insert(input_names[onnx_idx]);
                     auto init_name = ResolveToInitializer(input_names[onnx_idx], graph_input_aliases, subgraph.all_initializers);
                     if (!init_name.empty())
                         consumed_initializer_names.insert(init_name);
@@ -2026,70 +2090,10 @@ bool FullGraphCompiler::TranslateNodes()
         compiled_nodes.push_back(std::move(compiled_node));
     }
 
-    // Strip dead compiled_nodes: nodes whose outputs are never consumed as a
-    // DML edge. dml_consumed_names was built during translation with the same
-    // input-count limits as edge wiring, so translation-time-only inputs (e.g.
-    // Clip's min/max) are already excluded.
-    //
-    // Algorithm: count how many dml_consumed_names reference each node (via
-    // value_producer). Nodes with refcount 0 are dead leaves. Killing a leaf
-    // decrements its input producers' refcounts — if a producer hits 0, it
-    // cascades. Single O(N) pass via work queue.
-    node_is_live.assign(compiled_nodes.size(), true);
-    {
-        for (const auto& [name, _] : subgraph.graph_output_map)
-            dml_consumed_names.insert(name);
-
-        // Refcount: how many names in dml_consumed_names each node produces.
-        std::vector<size_t> refcount(compiled_nodes.size(), 0);
-        for (const auto& [name, prod] : value_producer) {
-            if (dml_consumed_names.count(name))
-                ++refcount[prod.first];
-        }
-
-        // Collect wired input names per node (for decrementing producers on death).
-        std::vector<std::vector<std::string>> wired_inputs(compiled_nodes.size());
-        for (size_t i = 0; i < compiled_nodes.size(); ++i) {
-            const auto& compiled_node = compiled_nodes[i];
-            size_t num_primary_inputs = compiled_node.translated->primary_input_count.value_or(
-                compiled_node.translated->input_tensors.size());
-            for (size_t s = 0; s < compiled_node.input_names.size() && s < num_primary_inputs; ++s) {
-                size_t name_idx = compiled_node.translated->input_name_reorder.empty()
-                    ? s : compiled_node.translated->input_name_reorder[s];
-                if (name_idx < compiled_node.input_names.size())
-                    wired_inputs[i].push_back(compiled_node.input_names[name_idx]);
-            }
-            for (const auto& sn : compiled_node.translated->sub_nodes) {
-                for (const auto& [onnx_idx, _] : sn.graph_inputs) {
-                    if (onnx_idx < compiled_node.input_names.size())
-                        wired_inputs[i].push_back(compiled_node.input_names[onnx_idx]);
-                }
-            }
-        }
-
-        // Seed work queue with all zero-refcount nodes.
-        std::vector<size_t> dead_queue;
-        for (size_t i = 0; i < compiled_nodes.size(); ++i) {
-            if (refcount[i] == 0)
-                dead_queue.push_back(i);
-        }
-
-        // Process: mark dead, decrement upstream producers, cascade.
-        for (size_t qi = 0; qi < dead_queue.size(); ++qi) {
-            size_t di = dead_queue[qi];
-            node_is_live[di] = false;
-            DML_PERF_LOG("[Compile] dead node: compiled_nodes[", di,
-                "] op=", compiled_nodes[di].op_type, "\n");
-            for (const auto& inp_name : wired_inputs[di]) {
-                auto it = value_producer.find(inp_name);
-                if (it != value_producer.end()) {
-                    size_t prod_idx = it->second.first;
-                    if (node_is_live[prod_idx] && --refcount[prod_idx] == 0)
-                        dead_queue.push_back(prod_idx);
-                }
-            }
-        }
-    }
+    // Strip dead compiled_nodes (see StripDeadNodes): nodes whose outputs are never
+    // consumed as a DML edge and are not graph outputs.
+    node_is_live = StripDeadNodes(compiled_nodes, value_producer, graph_input_aliases,
+                                  subgraph.graph_output_map);
     return true;
 }
 
@@ -3812,7 +3816,6 @@ static bool CompileFromSnapshot(
     std::unordered_map<std::string, std::pair<size_t, size_t>> value_producer;
     std::unordered_map<std::string, std::string> graph_input_aliases;
     std::unordered_set<std::string> consumed_initializer_names;
-    std::unordered_set<std::string> dml_consumed_names;
 
     // Graph output set + map (owned): the partition outputs are every produced
     // value not consumed internally. We approximate with the last node's outputs
@@ -3916,14 +3919,12 @@ static bool CompileFromSnapshot(
                 ? s : translated_ptr->input_name_reorder[s];
             if (name_idx >= input_names.size()) continue;
             const auto& in_name = input_names[name_idx];
-            dml_consumed_names.insert(in_name);
             auto init_name = ResolveToInitializer(in_name, graph_input_aliases, all_initializers);
             if (!init_name.empty()) consumed_initializer_names.insert(init_name);
         }
         for (const auto& sn : translated_ptr->sub_nodes) {
             for (const auto& [onnx_idx, _] : sn.graph_inputs) {
                 if (onnx_idx < input_names.size()) {
-                    dml_consumed_names.insert(input_names[onnx_idx]);
                     auto init_name = ResolveToInitializer(input_names[onnx_idx], graph_input_aliases, all_initializers);
                     if (!init_name.empty()) consumed_initializer_names.insert(init_name);
                 }
@@ -3942,45 +3943,9 @@ static bool CompileFromSnapshot(
         compiled_nodes.push_back(std::move(compiled_node));
     }
 
-    // Dead-node strip (identical to static path).
-    std::vector<bool> node_is_live(compiled_nodes.size(), true);
-    {
-        for (const auto& [name, _] : graph_output_map)
-            dml_consumed_names.insert(name);
-        std::vector<size_t> refcount(compiled_nodes.size(), 0);
-        for (const auto& [name, prod] : value_producer)
-            if (dml_consumed_names.count(name)) ++refcount[prod.first];
-        std::vector<std::vector<std::string>> wired_inputs(compiled_nodes.size());
-        for (size_t i = 0; i < compiled_nodes.size(); ++i) {
-            const auto& cn = compiled_nodes[i];
-            size_t npi = cn.translated->primary_input_count.value_or(cn.translated->input_tensors.size());
-            for (size_t s = 0; s < cn.input_names.size() && s < npi; ++s) {
-                size_t name_idx = cn.translated->input_name_reorder.empty()
-                    ? s : cn.translated->input_name_reorder[s];
-                if (name_idx < cn.input_names.size())
-                    wired_inputs[i].push_back(cn.input_names[name_idx]);
-            }
-            for (const auto& sn : cn.translated->sub_nodes)
-                for (const auto& [onnx_idx, _] : sn.graph_inputs)
-                    if (onnx_idx < cn.input_names.size())
-                        wired_inputs[i].push_back(cn.input_names[onnx_idx]);
-        }
-        std::vector<size_t> dead_queue;
-        for (size_t i = 0; i < compiled_nodes.size(); ++i)
-            if (refcount[i] == 0) dead_queue.push_back(i);
-        for (size_t qi = 0; qi < dead_queue.size(); ++qi) {
-            size_t di = dead_queue[qi];
-            node_is_live[di] = false;
-            for (const auto& inp_name : wired_inputs[di]) {
-                auto it = value_producer.find(inp_name);
-                if (it != value_producer.end()) {
-                    size_t prod_idx = it->second.first;
-                    if (node_is_live[prod_idx] && --refcount[prod_idx] == 0)
-                        dead_queue.push_back(prod_idx);
-                }
-            }
-        }
-    }
+    // Strip dead compiled_nodes (shared with the static path; see StripDeadNodes).
+    std::vector<bool> node_is_live = StripDeadNodes(compiled_nodes, value_producer,
+                                                    graph_input_aliases, graph_output_map);
 
     // Mark OWNED_BY_DML initializers. DML decides owned (bound at init) vs runtime
     // (bound at execute) from the tensor desc AT THE CONSUMING EDGE'S TARGET. So the
