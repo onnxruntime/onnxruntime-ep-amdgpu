@@ -841,6 +841,7 @@ ExecutionProvider::ExecutionProvider(const ProviderFactory& factory, std::string
     PARSE_ENV_VAR(env_var::kPrecompileAtLoad, precompile_at_load_);
     PARSE_ENV_VAR(env_var::kCoalesceIO, coalesce_io_enable_);
     PARSE_ENV_VAR(env_var::kPrewarmStaging, prewarm_staging_);
+    PARSE_ENV_VAR(env_var::kPrivateCaptureStream, private_capture_stream_);
     PARSE_ENV_VAR(env_var::kStaticPadSeq, static_pad_seq_);
     // Not PARSE_ENV_VAR: we need to know whether the value was given, not just what it is.
     if (const auto pad_len_env{ParseEnvironmentVariable<std::size_t>(env_var::kStaticPadSeqLen)};
@@ -1054,6 +1055,17 @@ ExecutionProvider::~ExecutionProvider() {
         }};
         destroy_captured(cs.hip_graph_cache);
         destroy_captured(cs.hip_graph_cache_direct);
+        if (cs.capture_stream != nullptr) {
+            (void)hipStreamSynchronize(cs.capture_stream);
+            (void)hipStreamDestroy(cs.capture_stream);
+            cs.capture_stream = nullptr;
+        }
+        for (auto* ev : {&cs.capture_in, &cs.capture_out}) {
+            if (*ev != nullptr) {
+                (void)hipEventDestroy(*ev);
+                *ev = nullptr;
+            }
+        }
         // Staging inputs/outputs and the coalesce arenas come from hipMallocAsync, so
         // they are released with hipFreeAsync.  Best-effort teardown: the free is
         // queued on the default stream and reclaimed with the context at exit.
@@ -1612,6 +1624,7 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
     compute_state.max_dynamic_batch = max_dynamic_batch_;
     compute_state.compile_batches = compile_batches_;
     compute_state.coalesce_io = coalesce_io_enable_;
+    compute_state.private_capture_stream = private_capture_stream_;
     // Direct-bind zero-copy hipGraph is the default when hipGraph is enabled and
     // coalesce_io is off; coalesce_io routes inputs through the pinned staging
     // arena and is therefore mutually exclusive with the direct-bind path.
