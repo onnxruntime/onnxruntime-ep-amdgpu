@@ -190,6 +190,7 @@ Users can invoke Environment and Session variables in the same run but Environme
 | ORT_MIGRAPHX_HIP_GRAPH_ENABLE | 1 or 0 | 7.2 | Enable HIP graph capture and replay for the compiled MIGraphX model. |
 | ORT_MIGRAPHX_COMPUTE_MODE | eager \| balanced \| maximum, or their numeric equivalents 0 \| 50 \| 100 | 7.14 | Environment equivalent of the `compute_mode` session option; see its description above. An unrecognized value logs a warning and leaves the mode unchanged. |
 | ORT_MIGRAPHX_COALESCE_IO | 1 or 0 | 7.14 | Coalesce all host-resident inputs into a single Host-to-Device (H2D) transfer via the pinned-copy path. Requires ORT_MIGRAPHX_HIP_GRAPH_ENABLE=1; ignored (with a warning) when hipGraph is disabled. |
+| ORT_MIGRAPHX_PREWARM_STAGING | 1 or 0 (default 1) | 7.14 | With ORT_MIGRAPHX_HIP_GRAPH_ENABLE=1 and ORT_MIGRAPHX_COALESCE_IO=0, allocate the staging buffers and capture the staging hipGraphs (used by padded dynamic-batch calls) at session creation, as is already done with ORT_MIGRAPHX_COALESCE_IO=1. Direct-bind stays in use for calls whose batch matches a compiled batch size. Needs the compiled programs at load (ORT_MIGRAPHX_CACHE_DIR with a cached .mxr, or ORT_MIGRAPHX_PRECOMPILE_AT_LOAD). |
 |             |                      |             |
 | Depricated  | ROCm Version removed | Description |
 | ORT_MIGRAPHX_SAVE_COMPILED_MODEL | ROCm 6.4 | Enable saving a model as an MIGraphX (.mxr) format after compile. ( 0 or 1) |

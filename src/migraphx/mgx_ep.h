@@ -76,6 +76,11 @@ constexpr auto kMaxResidentPrograms = "ORT_MIGRAPHX_MAX_RESIDENT_PROGRAMS"sv;
 // write outputs detected at capture. Lets the pre-replay memset fan-out reduction
 // be disabled if a model's outputs are misclassified. Default off (detect + skip).
 constexpr auto kForceZeroAllGraphOutputs = "ORT_MIGRAPHX_FORCE_ZERO_ALL_OUTPUTS"sv;
+// With hipGraph on and coalesce_io off, also prewarm the staging graphs (used by padded
+// dynamic-batch calls) at load, keeping direct-bind for exact-bucket calls, so the
+// staging buffers are not allocated and the staging graphs are not captured during
+// traffic.  Default on.
+constexpr auto kPrewarmStaging = "ORT_MIGRAPHX_PREWARM_STAGING"sv;
 }  // namespace env_vars
 
 // EP-owned device staging buffer (pointer-stable across runs so it can be
@@ -567,7 +572,7 @@ private:
     // bakes in per-request ORT pointers), so the caller only invokes it under coalesce_io, where
     // staging is already the primary path.  Best-effort and no-throw: any failure just
     // leaves the affected buckets to the normal lazy capture path.
-    void PrewarmHipGraphs(ComputeState& compute_state) noexcept;
+    void PrewarmHipGraphs(ComputeState& compute_state, bool force_staging) noexcept;
     // Populate problem_cache_paths_ from the app override env var and the DLL-adjacent cache.
     void setup_problem_cache_paths();
 
@@ -625,6 +630,7 @@ private:
     std::string compile_batches_{};
     bool precompile_at_load_{true};
     bool coalesce_io_enable_{};
+    bool prewarm_staging_{true};
     bool cpu_control_flow_enable_{};
     bool static_pad_seq_{};
     std::size_t static_pad_seq_len_{};
