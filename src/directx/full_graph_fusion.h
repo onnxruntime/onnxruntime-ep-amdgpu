@@ -195,6 +195,10 @@ struct CompiledVariant {
     size_t                                               num_outputs = 0;
     std::vector<std::vector<int64_t>>                    output_dims;
     std::vector<uint64_t>                                output_bytes;
+
+    // Deferred path: compute_call_count of the last Compute that used this variant
+    // (LRU key for the signature_cache bound).
+    uint64_t                                             last_used = 0;
 };
 
 struct FullGraphKernelState {
@@ -246,6 +250,11 @@ struct FullGraphKernelState {
     // --- DEFERRED (runtime-fusion) path. Only set when `deferred` is true. ---
     bool                                                 deferred = false;
     std::unique_ptr<DeferredSubgraph>                    snapshot;  // owned partition
+    // Bounded LRU: every variant pins a compiled operator plus its persistent resource
+    // (tens of MB of host + GPU memory each), so a workload that never repeats an input
+    // shape — e.g. one-shot prefill over a dataset of distinct prompt lengths — would
+    // otherwise grow without limit until CompileGraph/allocation fails.
+    static constexpr size_t                              kMaxCachedVariants = 8;
     std::unordered_map<size_t, CompiledVariant>          signature_cache;  // sig -> variant
     CompiledVariant*                                     active = nullptr;  // current variant
 
