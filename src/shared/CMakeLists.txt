@@ -55,6 +55,8 @@ if(USE_HIPDNN OR USE_MIGRAPHX OR USE_ROCM)
     add_library(hip-shared STATIC
         hip/allocator.cc
         hip/allocator.h
+        hip/capture_lock.cc
+        hip/capture_lock.h
         hip/data_transfer.cc
         hip/data_transfer.h
         hip/stream_support.cc
