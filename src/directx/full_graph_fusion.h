@@ -254,7 +254,7 @@ struct FullGraphKernelState {
     // (tens of MB of host + GPU memory each), so a workload that never repeats an input
     // shape — e.g. one-shot prefill over a dataset of distinct prompt lengths — would
     // otherwise grow without limit until CompileGraph/allocation fails.
-    static constexpr size_t                              kMaxCachedVariants = 8;
+    static constexpr size_t                              kMaxCachedVariants = 16;
     std::unordered_map<size_t, CompiledVariant>          signature_cache;  // sig -> variant
     CompiledVariant*                                     active = nullptr;  // current variant
 
