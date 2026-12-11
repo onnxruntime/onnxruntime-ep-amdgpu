@@ -176,7 +176,12 @@ std::vector<std::pair<void*, std::size_t>> DetectRmwOutputs(ComputeState& cs,
             digests.resize(outputs.size());
             for (std::size_t i{0}; i < outputs.size(); ++i) {
                 const auto [ptr, bytes] = outputs[i];
-                HIP_CALL_THROW(hipMemcpy(host.data(), ptr, bytes, hipMemcpyDeviceToHost));
+                // Stream-ordered, not a plain hipMemcpy: that runs on the legacy null
+                // stream, which HIP rejects (hipErrorStreamCaptureImplicit) while any other
+                // session on the device is capturing, and the rejection also invalidates
+                // that other session's capture.
+                HIP_CALL_THROW(hipMemcpyAsync(host.data(), ptr, bytes, hipMemcpyDeviceToHost, stream));
+                HIP_CALL_THROW(hipStreamSynchronize(stream));
                 hash::Value v{};
                 hash::murmur3::x86_128(host.data(), bytes, 0u, v.data());
                 digests[i] = v;
