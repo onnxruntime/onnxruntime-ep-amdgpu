@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -76,6 +77,15 @@ constexpr auto kMaxResidentPrograms = "ORT_MIGRAPHX_MAX_RESIDENT_PROGRAMS"sv;
 // write outputs detected at capture. Lets the pre-replay memset fan-out reduction
 // be disabled if a model's outputs are misclassified. Default off (detect + skip).
 constexpr auto kForceZeroAllGraphOutputs = "ORT_MIGRAPHX_FORCE_ZERO_ALL_OUTPUTS"sv;
+// With hipGraph on and coalesce_io off, also prewarm the staging graphs (used by padded
+// dynamic-batch calls) at load, keeping direct-bind for exact-bucket calls, so the
+// staging buffers are not allocated and the staging graphs are not captured during
+// traffic.  Default on.
+constexpr auto kPrewarmStaging = "ORT_MIGRAPHX_PREWARM_STAGING"sv;
+// Capture lazily-captured graphs on an EP-owned non-blocking stream, joined to the
+// compute stream with events, instead of on the compute stream itself (which can be a
+// blocking stream handed in by the application, e.g. Triton).  Default on.
+constexpr auto kPrivateCaptureStream = "ORT_MIGRAPHX_PRIVATE_CAPTURE_STREAM"sv;
 }  // namespace env_vars
 
 // EP-owned device staging buffer (pointer-stable across runs so it can be
@@ -389,6 +399,16 @@ struct ComputeState {
     // the largest bucket's; they are created lazily the first time a bucket binds.
     bool coalesce_io{};
     bool staging_inputs_coalesced{};
+
+    // Lazy (hot-path) hipGraph capture runs on this EP-owned non-blocking stream,
+    // joined to the compute stream with capture_in/capture_out, so a capture never
+    // happens on an application-owned blocking stream.  Created on first use.
+    bool private_capture_stream{};
+    hipStream_t capture_stream{nullptr};
+    hipEvent_t capture_in{nullptr};
+    hipEvent_t capture_out{nullptr};
+    // Serializes use of capture_stream if one session is run from several threads.
+    std::shared_ptr<std::mutex> capture_mutex{std::make_shared<std::mutex>()};
     struct CoalesceArena {
         void* dev{nullptr};
         std::size_t bytes{};
@@ -567,7 +587,7 @@ private:
     // bakes in per-request ORT pointers), so the caller only invokes it under coalesce_io, where
     // staging is already the primary path.  Best-effort and no-throw: any failure just
     // leaves the affected buckets to the normal lazy capture path.
-    void PrewarmHipGraphs(ComputeState& compute_state) noexcept;
+    void PrewarmHipGraphs(ComputeState& compute_state, bool force_staging) noexcept;
     // Populate problem_cache_paths_ from the app override env var and the DLL-adjacent cache.
     void setup_problem_cache_paths();
 
@@ -625,6 +645,8 @@ private:
     std::string compile_batches_{};
     bool precompile_at_load_{true};
     bool coalesce_io_enable_{};
+    bool prewarm_staging_{true};
+    bool private_capture_stream_{true};
     bool cpu_control_flow_enable_{};
     bool static_pad_seq_{};
     std::size_t static_pad_seq_len_{};

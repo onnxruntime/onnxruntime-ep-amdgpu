@@ -176,7 +176,12 @@ std::vector<std::pair<void*, std::size_t>> DetectRmwOutputs(ComputeState& cs,
             digests.resize(outputs.size());
             for (std::size_t i{0}; i < outputs.size(); ++i) {
                 const auto [ptr, bytes] = outputs[i];
-                HIP_CALL_THROW(hipMemcpy(host.data(), ptr, bytes, hipMemcpyDeviceToHost));
+                // Stream-ordered, not a plain hipMemcpy: that runs on the legacy null
+                // stream, which HIP rejects (hipErrorStreamCaptureImplicit) while any other
+                // session on the device is capturing, and the rejection also invalidates
+                // that other session's capture.
+                HIP_CALL_THROW(hipMemcpyAsync(host.data(), ptr, bytes, hipMemcpyDeviceToHost, stream));
+                HIP_CALL_THROW(hipStreamSynchronize(stream));
                 hash::Value v{};
                 hash::murmur3::x86_128(host.data(), bytes, 0u, v.data());
                 digests[i] = v;
@@ -1463,6 +1468,64 @@ static void RunProgramEagerCopyingExtras(ComputeState& cs, hipStream_t stream,
     CopyUnboundOutputsToOrt(ctx, stream, *outputs, prog_output_indices, cs.mgx_output_to_ort);
 }
 
+namespace {
+
+// Lazy hipGraph capture on an EP-owned non-blocking stream (ORT_MIGRAPHX_PRIVATE_CAPTURE_STREAM).
+// The compute stream can be an application-owned *blocking* stream (Triton creates its
+// per-instance stream with default flags).  HIP rejects or invalidates work that touches
+// a capturing blocking stream from other threads -- e.g. hipMallocAsync fails with
+// hipErrorStreamCaptureUnsupported (900) while any blocking stream on the device is
+// capturing -- so with several sessions on one GPU, lazy captures on the compute stream
+// race with each other.  Warm-up + capture run here instead, ordered after everything
+// already queued on the compute stream (capture_in) and before anything queued after it
+// (capture_out).  The instantiated hipGraphExec is not bound to its capture stream and
+// still replays on the compute stream, exactly like the prewarmed graphs.
+class PrivateCaptureStream {
+public:
+    PrivateCaptureStream(ComputeState& cs, hipStream_t user_stream)
+        : cs_{cs}, user_{user_stream}
+    {
+        if (!cs.private_capture_stream) {
+            return;
+        }
+        lock_ = std::unique_lock<std::mutex>{*cs.capture_mutex};
+        if (cs.capture_stream == nullptr) {
+            HIP_CALL_THROW(hipStreamCreateWithFlags(&cs.capture_stream, hipStreamNonBlocking));
+        }
+        if (cs.capture_in == nullptr) {
+            HIP_CALL_THROW(hipEventCreateWithFlags(&cs.capture_in, hipEventDisableTiming));
+        }
+        if (cs.capture_out == nullptr) {
+            HIP_CALL_THROW(hipEventCreateWithFlags(&cs.capture_out, hipEventDisableTiming));
+        }
+        HIP_CALL_THROW(hipEventRecord(cs.capture_in, user_));
+        HIP_CALL_THROW(hipStreamWaitEvent(cs.capture_stream, cs.capture_in, 0));
+        active_ = true;
+    }
+
+    // Join back: work queued on the compute stream after this waits for the capture
+    // stream (warm-up outputs, scratch/output zeroing, post-capture warm-in replays).
+    ~PrivateCaptureStream() {
+        if (active_) {
+            (void)hipEventRecord(cs_.capture_out, cs_.capture_stream);
+            (void)hipStreamWaitEvent(user_, cs_.capture_out, 0);
+        }
+    }
+
+    PrivateCaptureStream(const PrivateCaptureStream&) = delete;
+    PrivateCaptureStream& operator=(const PrivateCaptureStream&) = delete;
+
+    hipStream_t get() const { return active_ ? cs_.capture_stream : user_; }
+
+private:
+    ComputeState& cs_;
+    hipStream_t user_;
+    std::unique_lock<std::mutex> lock_{};
+    bool active_{false};
+};
+
+}  // namespace
+
 void RunProgramOrHipGraph(ComputeState& cs, hipStream_t stream,
     const Ort::KernelContext& ctx,
     migraphx::program& program,
@@ -1506,7 +1569,13 @@ void RunProgramOrHipGraph(ComputeState& cs, hipStream_t stream,
         }
     }
 
-    if (!WarmupAndCaptureHipGraph(cs, stream, program, bind.params, bind.prog_output_indices, shape_key)) {
+    bool captured{false};
+    {
+        const PrivateCaptureStream capture{cs, stream};
+        captured = WarmupAndCaptureHipGraph(cs, capture.get(), program, bind.params,
+            bind.prog_output_indices, shape_key);
+    }
+    if (!captured) {
         eager_run_with_extras();
         return;
     }
@@ -1598,7 +1667,13 @@ void RunProgramOrHipGraphDirect(ComputeState& cs, hipStream_t stream,
     // params to the current pointers, then warm up + capture.  WarmupAndCaptureHipGraphDirect
     // sets dbc.graph to the freshly captured entry.
     rebind_params();
-    if (!WarmupAndCaptureHipGraphDirect(cs, stream, program, dbc, shape_key, enable_flag)) {
+    bool captured{false};
+    {
+        const PrivateCaptureStream capture{cs, stream};
+        captured = WarmupAndCaptureHipGraphDirect(cs, capture.get(), program, dbc, shape_key,
+            enable_flag);
+    }
+    if (!captured) {
         eager_run_with_extras();
         return;
     }

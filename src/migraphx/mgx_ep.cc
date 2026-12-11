@@ -840,6 +840,8 @@ ExecutionProvider::ExecutionProvider(const ProviderFactory& factory, std::string
     PARSE_ENV_VAR(env_var::kCompileBatches, compile_batches_);
     PARSE_ENV_VAR(env_var::kPrecompileAtLoad, precompile_at_load_);
     PARSE_ENV_VAR(env_var::kCoalesceIO, coalesce_io_enable_);
+    PARSE_ENV_VAR(env_var::kPrewarmStaging, prewarm_staging_);
+    PARSE_ENV_VAR(env_var::kPrivateCaptureStream, private_capture_stream_);
     PARSE_ENV_VAR(env_var::kStaticPadSeq, static_pad_seq_);
     // Not PARSE_ENV_VAR: we need to know whether the value was given, not just what it is.
     if (const auto pad_len_env{ParseEnvironmentVariable<std::size_t>(env_var::kStaticPadSeqLen)};
@@ -1053,6 +1055,17 @@ ExecutionProvider::~ExecutionProvider() {
         }};
         destroy_captured(cs.hip_graph_cache);
         destroy_captured(cs.hip_graph_cache_direct);
+        if (cs.capture_stream != nullptr) {
+            (void)hipStreamSynchronize(cs.capture_stream);
+            (void)hipStreamDestroy(cs.capture_stream);
+            cs.capture_stream = nullptr;
+        }
+        for (auto* ev : {&cs.capture_in, &cs.capture_out}) {
+            if (*ev != nullptr) {
+                (void)hipEventDestroy(*ev);
+                *ev = nullptr;
+            }
+        }
         // Staging inputs/outputs and the coalesce arenas come from hipMallocAsync, so
         // they are released with hipFreeAsync.  Best-effort teardown: the free is
         // queued on the default stream and reclaimed with the context at exit.
@@ -1269,20 +1282,27 @@ void ExecutionProvider::CollectTelemetry(telemetry::BackendData& out) const noex
 // MIGraphX EP, which runs the staging path under coalesce_io (use_direct_hip_graph =
 // hip_graph && !coalesce).
 //
+// force_staging=false (coalesce_io off, ORT_MIGRAPHX_PREWARM_STAGING) keeps direct-bind
+// for exact-bucket calls and only prewarms the staging graphs that padded calls use:
+// the per-input staging buffers are allocated and those graphs captured here, before
+// any traffic, instead of on the first padded call of each bucket.
+//
 // Best-effort / no-throw: on any failure the affected buckets simply fall back to the
 // normal lazy capture path (a capture failure disables hipGraph on the state exactly as
 // the lazy path would on the same failure).
-void ExecutionProvider::PrewarmHipGraphs(ComputeState& cs) noexcept
+void ExecutionProvider::PrewarmHipGraphs(ComputeState& cs, bool force_staging) noexcept
 try {
     if (cs.cached_programs.empty()) {
         return;
     }
     const HipDeviceGuard dev_guard{cs.device_id};
 
-    // The prewarmed graphs are staging-bound; route every hipGraph call through the
-    // (prewarmed) staging path so nothing captures on the hot path.
-    cs.use_direct_hip_graph = false;
-    cs.hybrid_output_enable = false;
+    if (force_staging) {
+        // The prewarmed graphs are staging-bound; route every hipGraph call through the
+        // (prewarmed) staging path so nothing captures on the hot path.
+        cs.use_direct_hip_graph = false;
+        cs.hybrid_output_enable = false;
+    }
 
     // Dedicated init stream: Compute has no ORT compute stream yet.  Capture runs here;
     // the instantiated hipGraphExec replays later on the per-run stream (exec is not
@@ -1376,9 +1396,10 @@ try {
     (void)hipStreamDestroy(stream);
 
     ORT_CXX_LOGF_NOEXCEPT(logger_, ORT_LOGGING_LEVEL_INFO,
-        "[mgx-prewarm] captured %zu/%zu compiled hipGraph bucket(s) at load "
-        "(staging path forced: direct/hybrid disabled)",
-        prewarmed, cs.cached_programs.size());
+        "[mgx-prewarm] captured %zu/%zu compiled hipGraph bucket(s) at load (%s)",
+        prewarmed, cs.cached_programs.size(),
+        force_staging ? "staging path forced: direct/hybrid disabled"
+                      : "staging graphs only: direct-bind kept for exact buckets");
 } catch (const std::exception& e) {
     ORT_CXX_LOGF_NOEXCEPT(logger_, ORT_LOGGING_LEVEL_WARNING,
         "[mgx-prewarm] exception during hipGraph prewarm: %s", e.what());
@@ -1603,6 +1624,7 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
     compute_state.max_dynamic_batch = max_dynamic_batch_;
     compute_state.compile_batches = compile_batches_;
     compute_state.coalesce_io = coalesce_io_enable_;
+    compute_state.private_capture_stream = private_capture_stream_;
     // Direct-bind zero-copy hipGraph is the default when hipGraph is enabled and
     // coalesce_io is off; coalesce_io routes inputs through the pinned staging
     // arena and is therefore mutually exclusive with the direct-bind path.
@@ -1693,7 +1715,12 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
     // programs are already in memory (preloaded from .mxr or precompiled at load).
     if (compute_state.hip_graph_enable && compute_state.coalesce_io &&
         !compute_state.cached_programs.empty()) {
-        PrewarmHipGraphs(compute_state);
+        PrewarmHipGraphs(compute_state, /*force_staging=*/true);
+    } else if (compute_state.hip_graph_enable && !compute_state.coalesce_io && prewarm_staging_ &&
+               !compute_state.cached_programs.empty()) {
+        // coalesce_io off: direct-bind graphs cannot be prewarmed (they bake in per-request
+        // ORT pointers), but the staging graphs used by padded calls can.
+        PrewarmHipGraphs(compute_state, /*force_staging=*/false);
     }
 
     node_compute_info = std::make_unique<NodeComputeInfo>(*this).release();
