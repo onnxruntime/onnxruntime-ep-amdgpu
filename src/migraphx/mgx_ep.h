@@ -432,6 +432,8 @@ struct ComputeState {
     std::unordered_map<ShapeKey, CapturedHipGraph> hip_graph_cache_direct{};  // direct/hybrid
     // Host inputs (e.g. scalar alpha) staged to device before run_async.
     Map<StagingBuffer> cpu_input_upload_bufs{};
+    // Session-lifetime scratch for dynamic outputs on the eager path (see RunEager).
+    Map<StagingBuffer> dynamic_output_scratch{};
 
     // ── Binding / shape-hash fast-path caches ────────────────────────────────
     // Staging parameter bindings keyed by shape hash (multi-entry, so alternating
