@@ -55,7 +55,9 @@ namespace {
 #ifdef USE_DML
 constexpr auto directmlBackend{LIBRARY_PREFIX ORT_TSTR("directx-backend") LIBRARY_SUFFIX};
 #endif
+#ifdef USE_MIGRAPHX
 constexpr auto migraphxBackend{LIBRARY_PREFIX ORT_TSTR("migraphx-backend") LIBRARY_SUFFIX};
+#endif
 constexpr auto hipBackend{LIBRARY_PREFIX ORT_TSTR("hip-backend") LIBRARY_SUFFIX};
 
 // One amdgpu-ep.dll can be registered under several EP names (the WinML package advertises
@@ -291,12 +293,17 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
     // under the Win32k-disable mitigation of the WebNN Compiler process. DirectML-only there,
     // and deliberately so, hence no load attempt and no warning.
     constexpr auto kSkippedVirtual{"not loaded in a virtual-device (WebNN compiler) process"};
+#ifdef USE_MIGRAPHX
     if (allow_virtual) {
         mgx_backend_.load_error = kSkippedVirtual;
     } else {
         LoadBackend(mgx_backend_, Backend::MIGraphX, migraphxBackend, kMIGraphXBackend,
             ort_api_base, default_logger);
     }
+#else
+    // Not built: no load attempt, so no "failed to load migraphx-backend" warning either.
+    mgx_backend_.load_error = "the AMDGPU EP was not built with MIGraphX support";
+#endif
 
     // hip (morphizen) backend: only present when built with USE_HIP.
 #ifdef USE_HIP

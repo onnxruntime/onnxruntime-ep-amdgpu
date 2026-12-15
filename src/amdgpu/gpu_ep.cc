@@ -64,8 +64,9 @@ Backend BackendForProfile(Profile profile) noexcept {
         case Profile::Optimized:
         case Profile::MIGraphX:
         default:
-            // Without DirectML support the wrapper always runs on MIGraphX.
-            return Backend::MIGraphX;
+            // Default GPU backend: MIGraphX, or Hip/DirectML when MIGraphX is not built.
+            // Without DirectML support, DirectX/Eager also land here.
+            return kDefaultGpuBackend;
     }
 }
 
@@ -246,10 +247,10 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, info.device_id.value_or(0)) != hipSuccess) {
             if (trace) {
-                std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> MIGraphX (default)"
-                          << std::endl;
+                std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> "
+                          << ToString(kDefaultGpuBackend) << " (default)" << std::endl;
             }
-            return Profile::MIGraphX;  // preserve the historical default on query failure
+            return kDefaultGpuProfile;  // historical default (MIGraphX) when built
         }
 
         Profile chosen = select_backend(prop.gcnArchName, model_arch_hash(info.model_arch),
@@ -401,8 +402,15 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     // Explicit profile is honored; Auto/Optimized derives from (ASIC, model_arch). select_backend()
     // (inside route_by_heuristic) applies both, so the result covers every profile value.
     const Profile effective = route_by_heuristic();
-    // DirectML not built (e.g. Linux): DirectML/Eager profiles map to MIGraphX here.
+    // Backends not built map to the default GPU backend here: DirectX/Eager without DirectML
+    // (e.g. Linux), and MIGraphX/Optimized/Auto without MIGraphX (-> Hip, then DirectML).
     backend_ = BackendForProfile(effective);
+#ifndef USE_MIGRAPHX
+    if (effective == Profile::MIGraphX) {
+        std::cout << "[warn] explicit profile: MIGraphX, but the AMDGPU EP was built without the MIGraphX"
+                  << " backend; using " << ToString(backend_) << " instead." << std::endl;
+    }
+#endif
 
     // A routed backend that failed to load fails session creation with its stored load error,
     // whether it was chosen explicitly or by Auto.

@@ -50,7 +50,9 @@ endif()
 target_include_directories(plugin-ep-utils PUBLIC
         ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/common)
 
-if(USE_HIPDNN OR USE_MIGRAPHX OR USE_ROCM)
+# hip-shared (HIP allocator/data transfer/stream + HIP runtime file list) is used by
+# both the AMDGPU wrapper and the MIGraphX backend.
+if(USE_AMDGPU OR USE_MIGRAPHX)
 
     add_library(hip-shared STATIC
         hip/allocator.cc

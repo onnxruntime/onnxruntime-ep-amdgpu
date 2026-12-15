@@ -61,8 +61,9 @@ inline bool is_webnn(const std::optional<std::string>& model_fw) {
 //   2. kArchModelBackend (arch prefix + model_arch) override, if any row matches
 //   3. HIP-enabled gfx115x / gfx117x + present model_arch -> Hip
 //      (gfx115* and gfx117*. OGA gen/LLM hint; any non-empty value. Not a kLlmModelArch scan.)
-//   4. gfx11 and newer                -> MIGraphX
+//   4. gfx11 and newer                -> MIGraphX (kDefaultGpuProfile: Hip when MIGraphX is not built)
 //   5. everything below gfx11 (gfx9/gfx10) -> DirectML
+// Override rows that pin a backend which is not built (MIGraphX without USE_MIGRAPHX) are skipped.
 inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_hash, bool is_webnn,
                               Profile profile) {
 
@@ -70,6 +71,10 @@ inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_has
     if (is_webnn) return Profile::DirectX;
     // 2. Exact (arch prefix, model_arch) override.
     for (const auto& row : kArchModelBackend) {
+#ifndef USE_MIGRAPHX
+        // MIGraphX backend not built: ignore rows pinning it, fall through to the arch rules.
+        if (row.backend == Profile::MIGraphX) continue;
+#endif
         if (arch_model_hash != kNoModelArch && row.model_arch_hash == arch_model_hash &&
             starts_with(gfx, row.arch_prefix)) {
             return row.backend;
@@ -83,9 +88,10 @@ inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_has
         return Profile::Hip;
     }
 #endif
-    // 4-5. Prefix buckets. gfx117 without model_arch still matches gfx11 → MIGraphX.
-    if (starts_with(gfx, "gfx11")) return Profile::MIGraphX;   // RDNA3 / RDNA3.5
-    if (starts_with(gfx, "gfx12")) return Profile::MIGraphX;   // RDNA4
+    // 4-5. Prefix buckets. gfx117 without model_arch still matches gfx11 → default GPU backend
+    //      (MIGraphX, or Hip when MIGraphX is not built).
+    if (starts_with(gfx, "gfx11")) return kDefaultGpuProfile;  // RDNA3 / RDNA3.5
+    if (starts_with(gfx, "gfx12")) return kDefaultGpuProfile;  // RDNA4
     return Profile::DirectX;                                   // pre-gfx11 (gfx9/gfx10)
 }
 

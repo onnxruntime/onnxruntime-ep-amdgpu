@@ -27,6 +27,22 @@ enum class Backend {
     Hip
 };
 
+// Default GPU backend: used wherever the wrapper falls back to "the" GPU backend (Auto gfx11/gfx12
+// bucket, HIP ASIC-query failure, Auto/Optimized/MIGraphX profiles). Historically MIGraphX; when the
+// MIGraphX backend is not built (USE_MIGRAPHX off) it is HIP, then DirectML.
+#if defined(USE_MIGRAPHX)
+inline constexpr Backend kDefaultGpuBackend = Backend::MIGraphX;
+inline constexpr Profile kDefaultGpuProfile = Profile::MIGraphX;
+#elif defined(USE_HIP)
+inline constexpr Backend kDefaultGpuBackend = Backend::Hip;
+inline constexpr Profile kDefaultGpuProfile = Profile::Hip;
+#elif defined(USE_DML)
+inline constexpr Backend kDefaultGpuBackend = Backend::DirectML;
+inline constexpr Profile kDefaultGpuProfile = Profile::DirectX;
+#else
+#error "The AMDGPU EP needs at least one backend: USE_MIGRAPHX, USE_HIP or USE_DML"
+#endif
+
 constexpr std::string_view ToString(Backend backend) noexcept {
     switch (backend) {
         case Backend::DirectML: return "DirectML";
