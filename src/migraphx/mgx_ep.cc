@@ -2668,9 +2668,15 @@ Ort::Status RunEager(ComputeState& compute_state,
                 migraphx_shape_datatype_t datatype;
                 GetMIGraphXType(tensor_type, datatype);
 
-                const auto prog_shape{param_shapes[name.c_str()]};
+                auto prog_shape{param_shapes[name.c_str()]};
                 if (datatype != prog_shape.type()) {
                     throw std::runtime_error{"NodeComputeInfo::Compute(): tensor parameter type mismatch"};
+                }
+                // Symbolic-batch program: its input shapes are dynamic, so bind the request's
+                // actual (unpadded) shape; select_module picks the matching submodule.
+                if (prog_shape.dynamic()) {
+                    const auto dims{tensor_info.GetShape()};
+                    prog_shape = migraphx::shape{datatype, std::vector<std::size_t>{dims.begin(), dims.end()}};
                 }
                 void* input_data{GetGpuInputData(compute_state, kernel_context, name, index, prog_shape, hip_stream)};
                 compute_params.add(name.c_str(), migraphx::argument{prog_shape, input_data});
@@ -2865,7 +2871,16 @@ try {
     Ort::Status status{};
     if (compute_state.program_has_dynamic_outputs) {
         // hipGraph capture and staging bind fixed-size outputs, so dynamic ones run eagerly.
-        RETURN_IF(io.needs_padding,
+        // A symbolic-batch program (dynamic inputs) runs the request unpadded, so bucket
+        // padding does not apply to it.
+        bool dynamic_inputs{false};
+        for (const auto& pname : io.param_shapes->names()) {
+            if (compute_state.input_name_indices.count(pname) > 0 && (*io.param_shapes)[pname].dynamic()) {
+                dynamic_inputs = true;
+                break;
+            }
+        }
+        RETURN_IF(io.needs_padding && !dynamic_inputs,
             "MIGraphX programs with dynamic outputs do not support batch or sequence padding");
         status = RunEager(compute_state, kernel_context, io);
     } else if (auto s{TryDirectBind(compute_state, kernel_context, io)}) {
