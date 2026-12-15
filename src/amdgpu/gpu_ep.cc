@@ -7,7 +7,9 @@
 #include "gpu_ep.h"
 
 #include "gpu_options.h"
-#include "mgx_options.h"
+#ifdef USE_MIGRAPHX
+#include "mgx_options.h"  // ep.migraphx.* option names relayed to the MIGraphX backend
+#endif
 #include "gpu_routing_policy.h"  // select_backend, model_arch_hash, is_webnn
 #include "hip/utils.h"           // hipGetDeviceProperties for ASIC-based backend routing
 #include "common/env_var.h"      // ParseEnvironmentVariableWithDefault (routing trace)
@@ -295,6 +297,9 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         create_backend(Backend::Hip);
     };
 
+#ifdef USE_MIGRAPHX
+    // Relays the MIGraphX-only provider options. Without MIGraphX they are still parsed into
+    // ProviderInfo (so apps passing them keep working) but ignored.
     const auto create_migraphx_backend = [&] {
         const auto get_name = [](const std::string_view sv) {
             return std::string{"ep."}.append(kMIGraphXBackend).append(".").append(sv);
@@ -398,6 +403,7 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         }
         create_backend(Backend::MIGraphX);
     };
+#endif
 
     // Explicit profile is honored; Auto/Optimized derives from (ASIC, model_arch). select_backend()
     // (inside route_by_heuristic) applies both, so the result covers every profile value.
@@ -422,7 +428,12 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
             create_hip_backend();
             break;
         case Backend::MIGraphX:
+#ifdef USE_MIGRAPHX
             create_migraphx_backend();
+#else
+            // Unreachable (BackendForProfile never yields MIGraphX here); fails with "not built".
+            create_backend(Backend::MIGraphX);
+#endif
             break;
     }
 }

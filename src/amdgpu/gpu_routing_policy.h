@@ -63,7 +63,7 @@ inline bool is_webnn(const std::optional<std::string>& model_fw) {
 //      (gfx115* and gfx117*. OGA gen/LLM hint; any non-empty value. Not a kLlmModelArch scan.)
 //   4. gfx11 and newer                -> MIGraphX (kDefaultGpuProfile: Hip when MIGraphX is not built)
 //   5. everything below gfx11 (gfx9/gfx10) -> DirectML
-// Override rows that pin a backend which is not built (MIGraphX without USE_MIGRAPHX) are skipped.
+// Override rows that pin MIGraphX are compiled out of kArchModelBackend when it is not built.
 inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_hash, bool is_webnn,
                               Profile profile) {
 
@@ -71,10 +71,6 @@ inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_has
     if (is_webnn) return Profile::DirectX;
     // 2. Exact (arch prefix, model_arch) override.
     for (const auto& row : kArchModelBackend) {
-#ifndef USE_MIGRAPHX
-        // MIGraphX backend not built: ignore rows pinning it, fall through to the arch rules.
-        if (row.backend == Profile::MIGraphX) continue;
-#endif
         if (arch_model_hash != kNoModelArch && row.model_arch_hash == arch_model_hash &&
             starts_with(gfx, row.arch_prefix)) {
             return row.backend;

@@ -113,7 +113,9 @@ private:
     // Declared before the allocators below so those are destroyed first, even when the
     // constructor throws: they call into the backend factories.
     BackendLibrary dml_backend_;
+#ifdef USE_MIGRAPHX
     BackendLibrary mgx_backend_;
+#endif
     BackendLibrary hip_backend_;
 
     // Backends that can contribute custom op schemas. Filled as each backend

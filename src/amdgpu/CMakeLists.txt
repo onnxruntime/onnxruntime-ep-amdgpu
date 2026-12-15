@@ -37,10 +37,12 @@ target_compile_definitions(amdgpu-ep PRIVATE $<$<BOOL:${USE_DML}>:USE_DML>)
 target_compile_definitions(amdgpu-ep PRIVATE $<$<BOOL:${USE_MIGRAPHX}>:USE_MIGRAPHX>)
 
 # Only the header-only mgx_options.h (provider option names) is used from the
-# MIGraphX backend sources, so reference the directory directly instead of the
-# migraphx-ep target, which does not exist when USE_MIGRAPHX is off.
-target_include_directories(amdgpu-ep PRIVATE
-        ${PROJECT_SOURCE_DIR}/src/migraphx)
+# MIGraphX backend sources, and only when the MIGraphX backend is built
+# (gpu_ep.cc includes it under USE_MIGRAPHX).
+if(USE_MIGRAPHX)
+    target_include_directories(amdgpu-ep PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/migraphx)
+endif()
 
 # The directml-ep target only exists when USE_DML is on (Windows)
 if(USE_DML)

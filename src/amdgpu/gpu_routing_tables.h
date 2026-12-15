@@ -62,6 +62,9 @@ struct arch_model_backend {
     std::uint64_t model_arch_hash;  // fnv1a of normalized model_arch
     Profile backend;
 };
+//     Rows pinning MIGraphX exist only when the MIGraphX backend is built (USE_MIGRAPHX); rows for
+//     other backends must be listed in both branches.
+#ifdef USE_MIGRAPHX
 constexpr std::array<arch_model_backend, 1> kArchModelBackend{{
     // Muse Glimmer (Llama-4-family) runs on the MIGraphX INT4 path on gfx1151 (Strix Halo).
     // Its OGA genai_config model.type is the distinct "muse_glimmer", so pin it to MIGraphX
@@ -70,6 +73,10 @@ constexpr std::array<arch_model_backend, 1> kArchModelBackend{{
     // select_backend()).
     {"gfx1151", fnv1a("muse_glimmer"), Profile::MIGraphX},
 }};
+#else
+// MIGraphX not built: no MIGraphX pins (muse_glimmer on gfx1151 takes the default HIP route).
+constexpr std::array<arch_model_backend, 0> kArchModelBackend{};
+#endif
 
 static_assert([] {
     for (const auto h : kLlmModelArch) if (h == kNoModelArch) return false;
@@ -79,5 +86,11 @@ static_assert([] {
     for (const auto& r : kArchModelBackend) if (r.model_arch_hash == kNoModelArch) return false;
     return true;
 }(), "an override row uses the no-model sentinel (0); it could never match");
+#ifndef USE_MIGRAPHX
+static_assert([] {
+    for (const auto& r : kArchModelBackend) if (r.backend == Profile::MIGraphX) return false;
+    return true;
+}(), "an override row pins MIGraphX, but the MIGraphX backend is not built");
+#endif
 
 }  // namespace gpu_ep
