@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <functional>
+#include <string>
+#include <string_view>
 #include <cstdlib>
 #include <thread>
 #include <utility>
@@ -115,6 +119,64 @@ std::vector<PlanTarget> build_plan_targets(bool bucketed,
     return {make_plan_target(ShapeHashForStaticShapes(input_name_indices, shapes_by_name), 0)};
 }
 
+
+// ---- Prototype: one symbolic-batch program instead of one program per bucket ----------------
+// ORT_MIGRAPHX_SYMBOLIC_BATCH=1: compile the model once with a symbolic batch dimension whose
+// optimals are the bucket sizes (migraphx split_sym_dim builds one submodule per bucket, sharing
+// the weights), save it as a single .mxr, and register that one program under every bucket key.
+// Run-time bucketing/padding is unchanged: a request padded to bucket b runs submodule b.
+bool symbolic_batch_enabled()
+{
+    const char* env{std::getenv("ORT_MIGRAPHX_SYMBOLIC_BATCH")};
+    return env != nullptr && std::string_view{env} == "1";
+}
+
+fs::path symbolic_mxr_path(const fs::path& cache_dir, const std::string& mxr_prefix,
+    const std::vector<PlanTarget>& targets)
+{
+    std::string ids;
+    for (const auto& t : targets) {
+        ids += t.hex;
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%016zx", std::hash<std::string>{}(ids));
+    return cache_dir / (mxr_prefix + "sym-" + buf + ".mxr");
+}
+
+void register_for_all(CachedPrograms& cached_programs, const std::vector<PlanTarget>& targets,
+    const migraphx::program& program)
+{
+    for (const auto& t : targets) {
+        cached_programs.insert_or_assign(t.key, program);  // shared handle, no copy of the program
+    }
+}
+
+migraphx::dynamic_dimension make_batch_symbol(const std::vector<std::size_t>& batch_sizes)
+{
+    std::vector<std::size_t> opts{batch_sizes};
+    std::sort(opts.begin(), opts.end());
+    migraphx_optimals_t opt_handle{};
+    migraphx::call(&migraphx_optimals_create, &opt_handle, opts.data(), opts.size());
+    const migraphx::optimals optimals{opt_handle, migraphx::own{}};
+    const migraphx::dynamic_dimension range{1, opts.back(), optimals};
+    return migraphx::dynamic_dimension{"ort_batch", {{"ort_batch", range}}};
+}
+
+migraphx::dynamic_dimensions make_dyn_dims(const migraphx::dynamic_dimension& batch,
+    const std::vector<std::int64_t>& base)
+{
+    std::vector<migraphx::dynamic_dimension> dims{batch};
+    for (const auto d : base) {
+        dims.emplace_back(std::to_string(d));  // symbolic constant: a shape mixes no range dims
+    }
+    std::vector<const_migraphx_dynamic_dimension_t> ptrs;
+    for (const auto& d : dims) {
+        ptrs.push_back(d.get_handle_ptr());
+    }
+    migraphx_dynamic_dimensions_t handle{};
+    migraphx::call(&migraphx_dynamic_dimensions_create, &handle, ptrs.data(), ptrs.size());
+    return migraphx::dynamic_dimensions{handle, migraphx::own{}};
+}
 }  // namespace
 
 PrecompilePlan BuildPrecompilePlan(const Ort::ConstGraph& graph, const Ort::ConstNode& fused_node,
@@ -210,6 +272,15 @@ Ort::Status PreloadMxrPrograms(const PrecompilePlan& plan, const Map<std::size_t
         return STATUS_OK;
     }
 
+    if (bucketed && symbolic_batch_enabled()) {
+        const auto targets{build_plan_targets(bucketed, batch_sizes, shapes_by_name, input_name_indices)};
+        migraphx::program program;
+        if (load_compiled_program(program, symbolic_mxr_path(cache_dir, mxr_prefix, targets))) {
+            register_for_all(cached_programs, targets, program);
+        }
+        return STATUS_OK;
+    }
+
     // Deserialising a .mxr is CPU-bound host work (msgpack -> value tree -> program) and the
     // buckets are independent, so load them on a few threads instead of one after another.
     std::vector<std::pair<hash::ShapeKey, fs::path>> todo;
@@ -277,6 +348,32 @@ Ort::Status CompileMissingPrograms(const PrecompilePlan& plan, const Map<std::si
 
     const auto external_data_dir_resolved{external_data_dir.empty() ?
         model_path.parent_path() : external_data_dir};
+
+    if (bucketed && symbolic_batch_enabled()) {
+        const auto targets{build_plan_targets(bucketed, batch_sizes, shapes_by_name, input_name_indices)};
+        if (std::all_of(targets.begin(), targets.end(),
+                [&](const auto& t) { return cached_programs.count(t.key) != 0; })) {
+            return STATUS_OK;
+        }
+        migraphx::onnx_options onnx_options;
+        onnx_options.set_external_data_path(external_data_dir_resolved.string());
+        in_memory_initializers.Register(onnx_options);
+        const auto batch{make_batch_symbol(batch_sizes)};
+        for (const auto& [name, _] : input_name_indices) {
+            onnx_options.set_dyn_input_parameter_shape(name, make_dyn_dims(batch, shapes_by_name.at(name)));
+        }
+        auto program{migraphx::parse_onnx_buffer(std::string{onnx_string}, onnx_options)};
+        migraphx::program_parameters params;
+        calibrate_and_quantize(program, target, params, fp16_enable, bf16_enable, int8_enable, fp8_enable,
+            int8_calibration_cache_available, dynamic_ranges);
+        compile_program(program, target, exhaustive_tune, mlss_use_specific_ops, compute_mode,
+            problem_cache_paths, hiprtc_disable_processes);
+        if (!disable_compiled_model_caching && !cache_dir.empty()) {
+            save_compiled_program(program, symbolic_mxr_path(cache_dir, mxr_prefix, targets));
+        }
+        register_for_all(cached_programs, targets, program);
+        return STATUS_OK;
+    }
 
     for (const auto& plan_target : build_plan_targets(bucketed, batch_sizes, shapes_by_name, input_name_indices)) {
         if (cached_programs.count(plan_target.key) != 0) {
