@@ -53,8 +53,15 @@ constexpr std::string_view ToString(Backend backend) noexcept {
 }
 
 struct ProviderInfo {
+    // Umbrella options (routing, device selection), independent of the backends that are built.
     Profile profile{Profile::Auto};
     std::optional<int> device_id{};
+    std::optional<fs::path> cache_dir{};
+    std::optional<std::string> model_arch{};
+    std::optional<std::string> model_fw{};  // caller framework (e.g. "webnn"); "webnn" -> DirectML
+
+#ifdef USE_MIGRAPHX
+    // MIGraphX-only options, relayed to the migraphx backend (see create_migraphx_backend).
     std::optional<bool> disable_caching{};
     std::optional<bool> force_recompile{};
     std::optional<bool> precompile_at_load{};
@@ -62,11 +69,8 @@ struct ProviderInfo {
     std::optional<bool> hiprtc_disable_processes{};
     // Relayed verbatim to the migraphx backend, which validates it.
     std::optional<std::string> compute_mode{};
-    std::optional<fs::path> cache_dir{};
     std::optional<std::string> mlss_use_specific_ops{};
     std::optional<bool> cpu_control_flow{};
-    std::optional<std::string> model_arch{};
-    std::optional<std::string> model_fw{};  // caller framework (e.g. "webnn"); "webnn" -> DirectML
     std::optional<std::string> hip_graph_enable{};
     // Static seq-padding: recognized here only so the umbrella can relay them to the
     // migraphx backend (which implements the pad/slice). Stored as strings verbatim.
@@ -74,6 +78,7 @@ struct ProviderInfo {
     std::optional<std::string> static_pad_seq_len{};
     std::optional<std::string> static_pad_inputs{};
     std::optional<std::string> static_pad_outputs{};
+#endif
 
     ProviderInfo() = default;
 

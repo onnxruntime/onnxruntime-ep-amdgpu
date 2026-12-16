@@ -298,8 +298,8 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     };
 
 #ifdef USE_MIGRAPHX
-    // Relays the MIGraphX-only provider options. Without MIGraphX they are still parsed into
-    // ProviderInfo (so apps passing them keep working) but ignored.
+    // Relays the MIGraphX-only provider options. Without MIGraphX they are not parsed at all
+    // (ProviderInfo ignores unknown keys, so apps passing them keep working).
     const auto create_migraphx_backend = [&] {
         const auto get_name = [](const std::string_view sv) {
             return std::string{"ep."}.append(kMIGraphXBackend).append(".").append(sv);
