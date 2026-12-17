@@ -1800,10 +1800,7 @@ static OrtStatus* OpActivation_ComputeMultiInput(
         }
 
         auto get_res = [&](const OrtValue* v) -> ID3D12Resource* {
-            void* raw = nullptr;
-            OrtStatus* st = api.GetTensorMutableData(const_cast<OrtValue*>(v), &raw);
-            if (st || !raw) { if (st) api.ReleaseStatus(st); return nullptr; }
-            return state->provider->DecodeResource(raw);
+            return state->provider->ResolveBindableResource(v);
         };
 
         // Resolve the GPU resource for an input slot: a dynamic slot binds the
@@ -2128,10 +2125,7 @@ static OrtStatus* OpActivation_ComputeTwoInput(
         return nullptr;
 
     auto get_resource = [&](const OrtValue* v) -> ID3D12Resource* {
-        void* raw = nullptr;
-        OrtStatus* st = api.GetTensorMutableData(const_cast<OrtValue*>(v), &raw);
-        if (st || !raw) { if (st) api.ReleaseStatus(st); return nullptr; }
-        return state->provider->DecodeResource(raw);
+        return state->provider->ResolveBindableResource(v);
     };
 
     // For the constant side, use the pre-uploaded GPU resource directly.

@@ -26,9 +26,16 @@ namespace dml_ep {
             , m_pooledResourceId(pooledResourceId)
             , m_resourceWrapper(resourceWrapper)
             , m_requestedSize(requestedSize)
-        {}
+        {
+            RegisterLive(this);
+        }
 
         ~PluginDmlAllocationInfo();
+
+        // True if p is a live PluginDmlAllocationInfo, i.e. a DML allocation handle that may be decoded.
+        // Lets callers tell a real handle from a raw CPU pointer when both carry the same memory info
+        // (HOST_ACCESSIBLE tensors can be either, depending on which allocator served them).
+        static bool IsLive(const void* p);
 
         DmlBucketizedBufferAllocator* GetOwner() const
         {
@@ -61,6 +68,9 @@ namespace dml_ep {
         }
 
     private:
+        static void RegisterLive(const PluginDmlAllocationInfo* p);
+        static void UnregisterLive(const PluginDmlAllocationInfo* p);
+
         // The bucketized buffer allocator must outlive the allocation info
         DmlBucketizedBufferAllocator* m_owner;
         size_t m_allocationId; // For debugging purposes

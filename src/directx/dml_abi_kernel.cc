@@ -392,6 +392,12 @@ AbiSafeTensor::AbiSafeTensor(
     status = ort_api_->GetTensorMutableData(const_cast<OrtValue*>(ort_value_), &cached_data_);
     if (status) { ort_api_->ReleaseStatus(status); cached_data_ = nullptr; return; }
 
+    // CPU-backed HOST_ACCESSIBLE tensors have no DML allocation behind them; treat them as CPU data.
+    if (!cached_is_cpu_ && execution_provider_ &&
+        execution_provider_->IsCpuBackedHostAccessible(ort_api_->MemoryInfoGetDeviceMemType(mem_info), cached_data_)) {
+        cached_is_cpu_ = true;
+    }
+
     // For GPU tensors, eagerly resolve the ABI data interface (ID3D12Resource*).
     // Mirrors ORT's TensorWrapper constructor which calls TranslateAllocationDataToAbi once.
     if (!cached_is_cpu_ && cached_data_ && execution_provider_) {

@@ -635,7 +635,7 @@ OrtStatus* ORT_API_CALL ProviderFactory::CreateAllocatorImpl(OrtEpFactory* this_
                 }
             }
             // Flag off / no host-accessible allocator built -> serve a plain CPU allocator.
-            *allocator = std::make_unique<CpuAllocator>(memory_info).release();
+            *allocator = factory.GetFallbackCpuAllocator(memory_info);
             return nullptr;
         }
 
@@ -661,7 +661,7 @@ OrtStatus* ORT_API_CALL ProviderFactory::CreateAllocatorImpl(OrtEpFactory* this_
         // Return a passthrough allocator that wraps the memory_info. The real per-session
         // GPU allocator (DmlBucketizedBufferAllocator) is created by the EP-level
         // OrtEp::CreateAllocator in ExecutionProviderPlugin::CreateAllocatorImpl.
-        *allocator = std::make_unique<CpuAllocator>(memory_info).release();
+        *allocator = factory.GetFallbackCpuAllocator(memory_info);
         return nullptr;
     } catch (const std::exception& e) {
         // noexcept ABI boundary (session-init): allocator construction / CreatePreferredAllocators can
