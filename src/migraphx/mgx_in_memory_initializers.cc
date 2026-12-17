@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <numeric>
+#include <type_traits>
+#include <utility>
 
 namespace mgx_ep {
 
@@ -13,13 +15,36 @@ namespace {
 constexpr const char* kInMemoryLocation{"*/_MIGRAPHX_EP_IN_MEMORY_/*"};
 // Half of protobuf's 2 GB limit, leaving the rest for the graph itself.
 constexpr std::size_t kMaxInlineBytes{std::size_t{1} << 30};
+
+// onnx_options::set_external_initializer arrived after MIGraphX 2.19.  Detect it from the
+// headers so the EP still builds against releases without it; there the initializers stay
+// in the proto, as they did before this class existed.
+template <typename Options, typename = void>
+struct HasSetExternalInitializer : std::false_type {};
+
+template <typename Options>
+struct HasSetExternalInitializer<Options,
+    std::void_t<decltype(std::declval<Options&>().set_external_initializer(
+        std::declval<const std::string&>(), std::declval<const char*>(), std::size_t{}))>>
+    : std::true_type {};
+
+constexpr bool kCanPassByPointer{HasSetExternalInitializer<migraphx::onnx_options>::value};
+
+// A template, so the call is only compiled when the API exists.
+template <typename Options>
+void SetExternalInitializer(Options& options, const std::string& name, gsl::span<const std::byte> data)
+{
+    if constexpr (HasSetExternalInitializer<Options>::value) {
+        options.set_external_initializer(name, reinterpret_cast<const char*>(data.data()), data.size());
+    }
+}
 }  // namespace
 
 HandleInitializerDataFunc InMemoryInitializers::Collector()
 {
     return [this](const Ort::ConstValueInfo& value_info, gsl::span<const std::byte> data,
                   bool& is_external, std::string& location, int64_t& offset) -> Ort::Status {
-        is_external = !data.empty();
+        is_external = kCanPassByPointer && !data.empty();
         if (is_external) {
             entries_.push_back({value_info.GetName(), data});
             location = kInMemoryLocation;
@@ -53,7 +78,7 @@ void InMemoryInitializers::Retain()
 void InMemoryInitializers::Register(migraphx::onnx_options& onnx_options) const
 {
     for (const auto& [name, data] : entries_) {
-        onnx_options.set_external_initializer(name, reinterpret_cast<const char*>(data.data()), data.size());
+        SetExternalInitializer(onnx_options, name, data);
     }
 }
 
