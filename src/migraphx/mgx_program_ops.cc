@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "hip/capture_lock.h"
+
 namespace mgx_ep {
 
 bool program_outputs_are_standard(const migraphx::program& prog) {
@@ -31,6 +33,7 @@ bool program_has_dynamic_outputs(const migraphx::program& prog) {
 bool load_compiled_program(migraphx::program& prog, const fs::path& path)
 try {
     if (!path.empty() && exists(path)) {
+        const auto capture_lock{hip::CaptureSharedLock()};
         auto loaded{migraphx::load(path.string().c_str())};
         if (!program_outputs_are_standard(loaded)) {
             return false;
@@ -55,6 +58,7 @@ bool save_compiled_program(const migraphx::program& prog, const fs::path& path, 
     try {
         migraphx::file_options options;
         options.set_file_format("msgpack");
+        const auto capture_lock{hip::CaptureSharedLock()};
         migraphx::save(prog, path.string().c_str(), options);
         return true;
     } catch (const std::exception& e) {
@@ -72,6 +76,7 @@ void calibrate_and_quantize(const migraphx::program& prog, const migraphx::targe
     bool fp16_enable, bool bf16_enable, bool int8_enable, bool fp8_enable, bool int8_calibration_cache_available,
     const std::unordered_map<std::string, float>& dynamic_range_map)
 {
+    const auto capture_lock{hip::CaptureSharedLock()};
     if ((int8_enable ^ fp8_enable) && int8_calibration_cache_available) {
         const auto param_shapes{prog.get_parameter_shapes()};
         std::unordered_set<std::string> program_param_names;
@@ -187,7 +192,10 @@ void compile_program(const migraphx::program& prog, const migraphx::target& targ
             options.set_advance_backend_option("convolution_layout", "channels_first");
         }
     }
-    prog.compile(target, options);
+    {
+        const auto capture_lock{hip::CaptureSharedLock()};
+        prog.compile(target, options);
+    }
     if (!program_outputs_are_standard(prog)) {
         throw std::runtime_error{
             "MIGraphX compiled a non-standard output for ONNX Runtime"};

@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "hip/allocator.h"
+#include "hip/capture_lock.h"
 #include "hip/utils.h"
 #include "mgx_dynamic_batch.h"
 #include "common/env_var.h"
@@ -346,6 +347,9 @@ bool WarmupAndCaptureHipGraphCommon(ComputeState& cs, hipStream_t stream,
         entry.graph = nullptr;
     }
 
+    // Covers both captures and the RMW probe between them (whose blocking hipMemcpy
+    // would break another session's capture); released before the warm-in replays.
+    auto capture_lock{hip::CaptureExclusiveLock()};
     try {
         // ThreadLocal capture mode so concurrent serving threads don't have their
         // unrelated stream work swept into this capture.
@@ -392,6 +396,7 @@ bool WarmupAndCaptureHipGraphCommon(ComputeState& cs, hipStream_t stream,
         // pointer drift is caught by CheckCapturedPtrsMatch and forces a recapture that
         // re-folds against the new pointers.
         FoldZeroingIntoCapturedGraph(cs, stream, program, params, shape_key, entry);
+        capture_lock.unlock();
 
         // Post-capture warm-in replays to settle workspace before first real use.  The
         // direct path zeroes scratch + RMW outputs before each launch; the staging path
