@@ -311,6 +311,31 @@ static HRESULT ExecuteReusableCommandList(
 }
 
 // ---------------------------------------------------------------------------
+// Deferred path: make room for one more variant in the signature cache by
+// dropping the least-recently-used ones. An evicted variant may still be
+// referenced by GPU work submitted on an earlier Compute (Flush() is
+// non-blocking), so its objects are handed to QueueReference, which holds them
+// until that work completes, before the cache's own references are released.
+// ---------------------------------------------------------------------------
+static void EvictLeastRecentlyUsedVariants(FullGraphKernelState& state)
+{
+    while (state.signature_cache.size() >= FullGraphKernelState::kMaxCachedVariants) {
+        auto lru = state.signature_cache.begin();
+        for (auto it = state.signature_cache.begin(); it != state.signature_cache.end(); ++it)
+            if (it->second.last_used < lru->second.last_used) lru = it;
+
+        CompiledVariant& v = lru->second;
+        if (v.compiled_op)          state.provider->QueueReference(v.compiled_op.Get());
+        if (v.persistent_allocator) state.provider->QueueReference(v.persistent_allocator.Get());
+        if (v.persistent_resource)  state.provider->QueueReference(v.persistent_resource.Get());
+        if (state.active == &v) state.active = nullptr;
+        DML_PERF_LOG("[RuntimeFusion] evicting variant sig=", lru->first,
+                     " last_used=", v.last_used, "\n");
+        state.signature_cache.erase(lru);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FullGraph_Compute — single GPU dispatch for the entire graph
 // ---------------------------------------------------------------------------
 
@@ -416,6 +441,7 @@ static OrtStatus* ORT_API_CALL FullGraph_Compute(
         auto cache_it = state->signature_cache.find(sig);
         if (cache_it != state->signature_cache.end()) {
             DML_PERF_LOG("[RuntimeFusion] sig=", sig, " HIT\n");
+            cache_it->second.last_used = state->compute_call_count;
             state->ActivateVariant(cache_it->second);
         } else {
             DML_PERF_LOG("[RuntimeFusion] sig=", sig, " MISS — compiling variant\n");
@@ -442,6 +468,8 @@ static OrtStatus* ORT_API_CALL FullGraph_Compute(
                         ("RuntimeFusion: deferred compile failed: " + compileError).c_str());
                 return api.CreateStatus(ORT_FAIL, "RuntimeFusion: deferred compile failed");
             }
+            variant.last_used = state->compute_call_count;
+            EvictLeastRecentlyUsedVariants(*state);
             auto [it, _] = state->signature_cache.emplace(sig, std::move(variant));
             state->ActivateVariant(it->second);
         }

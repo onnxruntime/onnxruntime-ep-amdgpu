@@ -176,6 +176,29 @@ void* DmlBucketizedBufferAllocator::AllocImpl(size_t size, AllocatorRoundingMode
     return allocInfo.Detach();
 }
 
+ID3D12Resource* DmlBucketizedBufferAllocator::GetSharedTemporaryResource(uint64_t size) {
+    if (!m_sharedTemporary || m_sharedTemporarySize < size) {
+        if (m_sharedTemporary) {
+            // Earlier dispatches may still be executing against the old buffer; keep it
+            // alive until that work completes, then drop it before allocating the
+            // replacement so the two are not both held by the allocator.
+            if (!m_context->IsClosed()) {
+                m_context->QueueReference(m_sharedTemporary->GetD3D12Resource());
+            }
+            m_sharedTemporary = nullptr;
+            m_sharedTemporarySize = 0;
+        }
+
+        // Round up so that a run of slightly longer inputs does not reallocate each time.
+        constexpr uint64_t granularity = c_sharedTemporaryResourceThreshold;
+        const uint64_t rounded = (size + granularity - 1) / granularity * granularity;
+        m_sharedTemporary = m_subAllocator->Alloc(gsl::narrow<size_t>(rounded));
+        m_sharedTemporarySize = rounded;
+    }
+
+    return m_sharedTemporary->GetD3D12Resource();
+}
+
 void DmlBucketizedBufferAllocator::FreeImpl(void* p) {
     // Release Lotus's reference on the allocation.  The allocation
     // also inherits IUnknown, and once its final reference reaches zero
