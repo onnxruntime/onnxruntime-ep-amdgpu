@@ -93,6 +93,8 @@ if(USE_HIPDNN OR USE_MIGRAPHX OR USE_ROCM)
             amd_comgr0715.pdb
             amd_comgr0716.dll
             amd_comgr0716.pdb
+            amd_comgr0718.dll
+            amd_comgr0718.pdb
             hiprtc0702.dll
             hiprtc0714.dll
             hiprtc0714.pdb
@@ -100,13 +102,17 @@ if(USE_HIPDNN OR USE_MIGRAPHX OR USE_ROCM)
             hiprtc0715.pdb
             hiprtc0716.dll
             hiprtc0716.pdb
+            hiprtc0718.dll
+            hiprtc0718.pdb
             hiprtc-builtins0702.dll
             hiprtc-builtins0714.dll
             hiprtc-builtins0714.pdb
             hiprtc-builtins0715.dll
             hiprtc-builtins0715.pdb
             hiprtc-builtins0716.dll
-            hiprtc-builtins0716.pdb)
+            hiprtc-builtins0716.pdb
+            hiprtc-builtins0718.dll
+            hiprtc-builtins0718.pdb)
             set(_source "${_hip_path}/${_file}")
             if (EXISTS "${_source}")
                 list(APPEND _hip_files "${_source}")

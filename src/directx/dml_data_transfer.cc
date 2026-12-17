@@ -61,6 +61,9 @@ std::shared_ptr<PluginDmlExecutionProviderImpl> DMLDataTransfer::ResolveOwningPr
         // only static_casts it). Its GetOwner() is the allocator that made it.
         void* data = nullptr;
         if (ort_api.GetTensorMutableData(const_cast<OrtValue*>(value), &data) != nullptr || !data) return nullptr;
+        // A HOST_ACCESSIBLE tensor may instead hold a raw CPU pointer; only decode live handles.
+        if (ep_api.MemoryDevice_GetMemoryType(dev) == OrtDeviceMemoryType_HOST_ACCESSIBLE &&
+            !PluginDmlAllocationInfo::IsLive(data)) return nullptr;
         return static_cast<PluginDmlAllocationInfo*>(data)->GetOwner();
     };
 

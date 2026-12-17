@@ -428,10 +428,7 @@ static OrtStatus* ORT_API_CALL BiasGelu_Compute(
 
     // Get D3D12 handle for the main input tensor.
     auto get_resource = [&](const OrtValue* v) -> ID3D12Resource* {
-        void* raw = nullptr;
-        OrtStatus* st = api.GetTensorMutableData(const_cast<OrtValue*>(v), &raw);
-        if (st || !raw) { if (st) api.ReleaseStatus(st); return nullptr; }
-        return state->provider->DecodeResource(raw);
+        return state->provider->ResolveBindableResource(v);
     };
 
     ID3D12Resource* r_main = get_resource(input0);

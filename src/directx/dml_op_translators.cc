@@ -3937,38 +3937,36 @@ static std::optional<TranslatedOp> TranslateSlice(
         int64_t start = starts_raw[i];
         int64_t end   = ends_raw[i];
 
-        // Clamp start/end following ONNX Slice semantics.
-        if (start < 0) start += dim_size;
-        if (end < 0)   end   += dim_size;
+        // Resolve from-the-back offsets per ONNX Slice semantics. INT_MIN is a sentinel
+        // meaning "the smallest possible value" (paired with a negative step to run to the
+        // very start); it must NOT have dim_size added (that would wrap). Mirrors ORT's
+        // SliceHelper (OperatorHelper.cpp).
+        constexpr int64_t kIntMinSentinel = std::numeric_limits<int32_t>::min();
+        if (start < 0 && start > kIntMinSentinel) start += dim_size;
+        if (end   < 0 && start > kIntMinSentinel) end   += dim_size;
+
+        // For negative steps the ONNX start/end are off-by-one relative to DML's window
+        // convention: DML_SLICE1 takes InputWindowOffsets as the minimum extent and uses
+        // the sign of InputWindowStrides for emission direction. Swap so start is the
+        // minimum and end the exclusive maximum, then shift both by one (guarding against
+        // INT64_MAX wrap) — matching ORT's SliceHelper.
+        if (step < 0) {
+            std::swap(start, end);
+            constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+            if (start < kInt64Max) start += 1;
+            if (end   < kInt64Max) end   += 1;
+        }
+
+        // Clamp to the dimension; DML derives the output count as ceil(size / |step|).
         start = std::clamp<int64_t>(start, 0, dim_size);
         end   = std::clamp<int64_t>(end,   0, dim_size);
+        int64_t window = std::max<int64_t>(end - start, 0);
+        int64_t abs_step = step < 0 ? -step : step;
 
-        // InputWindowSizes is the input-space extent (end - start); DML derives
-        // the output count as ceil(InputWindowSizes / |stride|). out_sizes tracks
-        // that strided output count for the fallback output shape.
-        if (step > 0) {
-            if (start >= end) {
-                offsets[axis] = static_cast<uint32_t>(start);
-                sizes[axis] = 0;
-                out_sizes[axis] = 0;
-            } else {
-                offsets[axis] = static_cast<uint32_t>(start);
-                sizes[axis] = static_cast<uint32_t>(end - start);
-                out_sizes[axis] = static_cast<uint32_t>((end - start + step - 1) / step);
-            }
-        } else {
-            // Negative step: DML SLICE1 supports negative InputWindowStrides.
-            if (end >= start) {
-                offsets[axis] = static_cast<uint32_t>(start);
-                sizes[axis] = 0;
-                out_sizes[axis] = 0;
-            } else {
-                offsets[axis] = static_cast<uint32_t>(start);
-                sizes[axis] = static_cast<uint32_t>(start - end);
-                out_sizes[axis] = static_cast<uint32_t>((start - end + (-step) - 1) / (-step));
-            }
-        }
-        strides[axis] = static_cast<int32_t>(step);
+        offsets[axis]   = static_cast<uint32_t>(start);
+        sizes[axis]     = static_cast<uint32_t>(window);
+        out_sizes[axis] = static_cast<uint32_t>(window / abs_step + (window % abs_step != 0 ? 1 : 0));
+        strides[axis]   = static_cast<int32_t>(step);
     }
 
     // Pad to 4D (rank is already >= 4 from value_shapes padding).
