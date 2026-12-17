@@ -46,10 +46,11 @@ struct ProviderFactory : OrtEpFactory, ApiPtrs {
     // Fails with the stored load error if the backend is unavailable. On success also returns
     // the backend factory that owns ep and that backend's telemetry collector (null if it has
     // none), so the caller does not have to read them back from the shared slot below, which a
-    // concurrently created session may already have overwritten.
-    Ort::Status CreateBackend(Backend backend, const OrtSessionOptions* session_options,
-        const OrtLogger* logger, OrtEp*& ep, OrtEpFactory*& ep_factory,
-        telemetry::GetBackendDataFn& get_telemetry);
+    // concurrently created session may already have overwritten. devices are the hardware
+    // devices selected for the AMDGPU EP.
+    Ort::Status CreateBackend(Backend backend, gsl::span<const OrtHardwareDevice* const> devices,
+        const OrtSessionOptions* session_options, const OrtLogger* logger, OrtEp*& ep,
+        OrtEpFactory*& ep_factory, telemetry::GetBackendDataFn& get_telemetry);
 
     // Backend factory of the most recently created EP, for the factory-level allocator and
     // data transfer fallbacks that have no session to pin to.

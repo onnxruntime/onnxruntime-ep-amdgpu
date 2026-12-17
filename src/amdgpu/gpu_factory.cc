@@ -367,15 +367,23 @@ const BackendLibrary& ProviderFactory::FindBackend(Backend backend) const noexce
     return mgx_backend_;
 }
 
-Ort::Status ProviderFactory::CreateBackend(Backend backend, const OrtSessionOptions* session_options,
-    const OrtLogger* logger, OrtEp*& ep, OrtEpFactory*& ep_factory, telemetry::GetBackendDataFn& get_telemetry)
+Ort::Status ProviderFactory::CreateBackend(Backend backend, gsl::span<const OrtHardwareDevice* const> devices,
+    const OrtSessionOptions* session_options, const OrtLogger* logger, OrtEp*& ep, OrtEpFactory*& ep_factory,
+    telemetry::GetBackendDataFn& get_telemetry)
 {
     const BackendLibrary& library{FindBackend(backend)};
     if (!library.IsLoaded()) {
         return MAKE_STATUS(ORT_FAIL, ToString(backend), " backend requested, but it is unavailable: ",
             library.load_error);
     }
-    RETURN_IF_ERROR(library.factory->CreateEp(library.factory, nullptr, nullptr, 0, session_options, logger, &ep));
+    // The hip backend picks the GPU it runs on among the selected devices; the other backends
+    // choose their device themselves.
+    if (backend != Backend::Hip) {
+        devices = {};
+    }
+    const std::vector<const OrtKeyValuePairs*> ep_metadata(devices.size(), nullptr);
+    RETURN_IF_ERROR(library.factory->CreateEp(library.factory, devices.data(), ep_metadata.data(), devices.size(),
+        session_options, logger, &ep));
     ep_factory = library.factory;
     get_telemetry = library.telemetry;
     backend_ep_factory_ = library.factory;
@@ -517,12 +525,7 @@ Ort::Status ProviderFactory::CreateEp(gsl::span<const OrtHardwareDevice* const> 
     gsl::span<const OrtKeyValuePairs* const> /* ep_metadata */,
     const Ort::ConstSessionOptions& session_options, const OrtLogger* logger, OrtEp* &ep)
 try {
-    ep = nullptr;
-    if (devices.size() > 1) {
-        return MAKE_STATUS(ORT_INVALID_ARGUMENT, "only supports selection for a single device");
-    }
-
-    ep = std::make_unique<ExecutionProvider>(*this, ep_name_, session_options, logger).release();
+    ep = std::make_unique<ExecutionProvider>(*this, ep_name_, devices, session_options, logger).release();
     return STATUS_OK;
 } catch (const Ort::Exception& e) {
     return Ort::Status{e};
