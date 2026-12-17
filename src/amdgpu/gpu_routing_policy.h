@@ -83,7 +83,10 @@ inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_has
         return Profile::Hip;
     }
 #endif
-    // 4-5. Prefix buckets. gfx117 without model_arch still matches gfx11 → MIGraphX.
+    // for OGA with gfx12, use directx
+    if (starts_with(gfx, "gfx12") && arch_model_hash != kNoModelArch) return Profile::DirectX;
+    if (starts_with(gfx, "gfx11") && arch_model_hash != kNoModelArch) return Profile::DirectX;
+    //gfx117 without model_arch still matches gfx11 → MIGraphX.
     if (starts_with(gfx, "gfx11")) return Profile::MIGraphX;   // RDNA3 / RDNA3.5
     if (starts_with(gfx, "gfx12")) return Profile::MIGraphX;   // RDNA4
     return Profile::DirectX;                                   // pre-gfx11 (gfx9/gfx10)

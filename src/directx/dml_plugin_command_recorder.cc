@@ -154,16 +154,29 @@ void PluginDmlCommandRecorder::ExecuteOperator(
     {
         auto allocator = m_bufferAllocator.lock();
 
-        // Allocate and immediately free a temporary buffer. The buffer resource will still be
-        // alive (managed by the pool); freeing allows the resource to be shared with other operators.
-        void* tempResourceHandle = allocator->AllocImpl(static_cast<size_t>(temporaryResourceSize));
-        if (!tempResourceHandle)
+        ID3D12Resource* buffer = nullptr;
+        if (temporaryResourceSize >= DmlBucketizedBufferAllocator::c_sharedTemporaryResourceThreshold)
         {
-            ORT_THROW_HR(E_OUTOFMEMORY);
+            // Large temporaries share one exact-size buffer instead of power-of-two pool buckets.
+            buffer = allocator->GetSharedTemporaryResource(temporaryResourceSize);
+            if (!buffer)
+            {
+                ORT_THROW_HR(E_OUTOFMEMORY);
+            }
         }
+        else
+        {
+            // Allocate and immediately free a temporary buffer. The buffer resource will still be
+            // alive (managed by the pool); freeing allows the resource to be shared with other operators.
+            void* tempResourceHandle = allocator->AllocImpl(static_cast<size_t>(temporaryResourceSize));
+            if (!tempResourceHandle)
+            {
+                ORT_THROW_HR(E_OUTOFMEMORY);
+            }
 
-        ID3D12Resource* buffer = allocator->DecodeDataHandle(tempResourceHandle)->GetResource();
-        allocator->FreeImpl(tempResourceHandle);
+            buffer = allocator->DecodeDataHandle(tempResourceHandle)->GetResource();
+            allocator->FreeImpl(tempResourceHandle);
+        }
 
         // Bind the temporary resource.
         DML_BUFFER_BINDING bufferBinding = { buffer, 0, temporaryResourceSize };
