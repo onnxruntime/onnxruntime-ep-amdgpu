@@ -3,7 +3,12 @@
 
 #include "mgx_precompile.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "mgx_program_ops.h"
 #include "mgx_utils.h"
@@ -201,15 +206,53 @@ Ort::Status PreloadMxrPrograms(const PrecompilePlan& plan, const Map<std::size_t
         return STATUS_OK;
     }
 
-    for (const auto& target : build_plan_targets(bucketed, batch_sizes, shapes_by_name, input_name_indices)) {
-        if (cached_programs.count(target.key) != 0 || force_recompile) {
-            continue;
-        }
+    if (force_recompile) {
+        return STATUS_OK;
+    }
 
-        const fs::path mxr_path{cache_dir / (mxr_prefix + target.hex + ".mxr")};
-        migraphx::program program;
-        if (load_compiled_program(program, mxr_path)) {
-            cached_programs.emplace(target.key, std::move(program));
+    // Deserialising a .mxr is CPU-bound host work (msgpack -> value tree -> program) and the
+    // buckets are independent, so load them on a few threads instead of one after another.
+    std::vector<std::pair<hash::ShapeKey, fs::path>> todo;
+    for (const auto& target : build_plan_targets(bucketed, batch_sizes, shapes_by_name, input_name_indices)) {
+        if (cached_programs.count(target.key) == 0) {
+            todo.emplace_back(target.key, cache_dir / (mxr_prefix + target.hex + ".mxr"));
+        }
+    }
+    if (todo.empty()) {
+        return STATUS_OK;
+    }
+
+    std::size_t threads{std::max(1u, std::thread::hardware_concurrency())};
+    if (const char* env{std::getenv("ORT_MIGRAPHX_PRELOAD_THREADS")}; env != nullptr && *env != '\0') {
+        threads = std::max<std::size_t>(1, std::strtoul(env, nullptr, 10));
+    }
+    threads = std::min(threads, todo.size());
+
+    std::vector<migraphx::program> programs(todo.size());
+    std::vector<char> loaded(todo.size(), 0);
+    auto load_one{[&](std::size_t i) { loaded[i] = load_compiled_program(programs[i], todo[i].second) ? 1 : 0; }};
+    if (threads == 1) {
+        for (std::size_t i = 0; i < todo.size(); ++i) {
+            load_one(i);
+        }
+    } else {
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> pool;
+        pool.reserve(threads);
+        for (std::size_t w = 0; w < threads; ++w) {
+            pool.emplace_back([&] {
+                for (std::size_t i = next++; i < todo.size(); i = next++) {
+                    load_one(i);
+                }
+            });
+        }
+        for (auto& t : pool) {
+            t.join();
+        }
+    }
+    for (std::size_t i = 0; i < todo.size(); ++i) {
+        if (loaded[i] != 0) {
+            cached_programs.emplace(todo[i].first, std::move(programs[i]));
         }
     }
 

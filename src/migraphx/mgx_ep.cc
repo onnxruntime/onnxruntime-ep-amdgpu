@@ -1106,6 +1106,12 @@ ExecutionProvider::~ExecutionProvider() {
                 buf.data = nullptr;
             }
         }
+        for (auto& [param_name, sb] : cs.dynamic_output_scratch) {
+            if (sb.data != nullptr) {
+                (void)hipFree(sb.data);
+                sb.data = nullptr;
+            }
+        }
     }
 
     if (cpu_control_flow_enable_) {
@@ -2650,7 +2656,7 @@ Ort::Status RunEager(ComputeState& compute_state,
     auto output_shapes{program.get_output_shapes()};
     std::vector<size_t> output_indices;
     const auto hip_stream{io.hip_stream};
-    DynamicOutputScratch output_scratch{hip_stream};
+    std::vector<std::pair<std::string, migraphx::shape>> dynamic_scratch;
     if (param_shapes.size() > 0) {
         for (std::string name : param_shapes.names()) {
             if (input_name_indices.count(name) > 0) {
@@ -2675,9 +2681,8 @@ Ort::Status RunEager(ComputeState& compute_state,
                     // The ORT output size is unknown until the run: bind max-size scratch and let
                     // CopyUnboundOutputsToOrt copy the actual result out afterwards.
                     if (output_shape.dynamic()) {
-                        const auto scratch_shape{param_shapes[name.c_str()]};
-                        compute_params.add(name.c_str(), migraphx::argument{scratch_shape,
-                            output_scratch.Allocate(scratch_shape.bytes())});
+                        // Bound to a persistent buffer under compute_state.mutex below.
+                        dynamic_scratch.emplace_back(name, param_shapes[name.c_str()]);
                         continue;
                     }
                     output_indices.emplace_back(mgx_index);
@@ -2698,6 +2703,25 @@ Ort::Status RunEager(ComputeState& compute_state,
     }
     {
         std::lock_guard lock{compute_state.mutex};
+
+        // Persistent per-output scratch for dynamic outputs instead of a per-call
+        // hipMallocAsync/hipFreeAsync: on gfx1151 a stream-ordered allocation queued right
+        // behind an SDMA input copy (inputs > 16 KB) stalled that copy ~1.4 ms.  Every user
+        // of these buffers runs inside this lock and its copy-out is synchronous, so the
+        // buffers are idle here and may be reused or grown.
+        for (const auto& [name, scratch_shape] : dynamic_scratch) {
+            auto& sb{compute_state.dynamic_output_scratch[name]};
+            if (sb.data == nullptr || sb.size_bytes < scratch_shape.bytes()) {
+                if (sb.data != nullptr) {
+                    HIP_CALL_THROW(hipStreamSynchronize(hip_stream));
+                    HIP_CALL_THROW(hipFree(sb.data));
+                    sb.data = nullptr;
+                }
+                HIP_CALL_THROW(hipMalloc(&sb.data, scratch_shape.bytes()));
+                sb.size_bytes = scratch_shape.bytes();
+            }
+            compute_params.add(name.c_str(), migraphx::argument{scratch_shape, sb.data});
+        }
 
         auto prog_outputs{program.run_async(compute_params, hip_stream)};
         CopyUnboundOutputsToOrt(kernel_context, hip_stream, prog_outputs, output_indices,

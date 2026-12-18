@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -58,6 +59,11 @@ bool save_compiled_program(const migraphx::program& prog, const fs::path& path, 
     try {
         migraphx::file_options options;
         options.set_file_format("msgpack");
+        // Store large literals in a memory-mapped <mxr>.<id>.data file beside the .mxr instead
+        // of inline msgpack blobs, so loading skips copying the weights through the value tree.
+        if (const char* env{std::getenv("ORT_MIGRAPHX_EXTERNAL_WEIGHTS")}; env != nullptr && std::string_view{env} == "1") {
+            options.set_external_weights_threshold(128 * 1024);
+        }
         const auto capture_lock{hip::CaptureSharedLock()};
         migraphx::save(prog, path.string().c_str(), options);
         return true;
