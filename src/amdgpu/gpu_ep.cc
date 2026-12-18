@@ -7,7 +7,9 @@
 #include "gpu_ep.h"
 
 #include "gpu_options.h"
-#include "mgx_options.h"
+#ifdef USE_MIGRAPHX
+#include "mgx_options.h"  // ep.migraphx.* option names relayed to the MIGraphX backend
+#endif
 #include "gpu_routing_policy.h"  // select_backend, model_arch_hash, is_webnn
 #include "hip/utils.h"           // hipGetDeviceProperties for ASIC-based backend routing
 #include "common/env_var.h"      // ParseEnvironmentVariableWithDefault (routing trace)
@@ -66,8 +68,9 @@ Backend BackendForProfile(Profile profile) noexcept {
         case Profile::Optimized:
         case Profile::MIGraphX:
         default:
-            // Without DirectML support the wrapper always runs on MIGraphX.
-            return Backend::MIGraphX;
+            // Default GPU backend: MIGraphX, or Hip/DirectML when MIGraphX is not built.
+            // Without DirectML support, DirectX/Eager also land here.
+            return kDefaultGpuBackend;
     }
 }
 
@@ -281,10 +284,10 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         const int routing_device = HipDeviceFor(devices.empty() ? nullptr : devices.front());
         if (hipGetDeviceProperties(&prop, info.device_id.value_or(routing_device)) != hipSuccess) {
             if (trace) {
-                std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> MIGraphX (default)"
-                          << std::endl;
+                std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> "
+                          << ToString(kDefaultGpuBackend) << " (default)" << std::endl;
             }
-            return Profile::MIGraphX;  // preserve the historical default on query failure
+            return kDefaultGpuProfile;  // historical default (MIGraphX) when built
         }
 
         Profile chosen = select_backend(prop.gcnArchName, model_arch_hash(info.model_arch),
@@ -329,6 +332,9 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         create_backend(Backend::Hip);
     };
 
+#ifdef USE_MIGRAPHX
+    // Relays the MIGraphX-only provider options. Without MIGraphX they are not parsed at all
+    // (ProviderInfo ignores unknown keys, so apps passing them keep working).
     const auto create_migraphx_backend = [&] {
         const auto get_name = [](const std::string_view sv) {
             return std::string{"ep."}.append(kMIGraphXBackend).append(".").append(sv);
@@ -432,12 +438,20 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         }
         create_backend(Backend::MIGraphX);
     };
+#endif
 
     // Explicit profile is honored; Auto/Optimized derives from (ASIC, model_arch). select_backend()
     // (inside route_by_heuristic) applies both, so the result covers every profile value.
     const Profile effective = route_by_heuristic();
-    // DirectML not built (e.g. Linux): DirectML/Eager profiles map to MIGraphX here.
+    // Backends not built map to the default GPU backend here: DirectX/Eager without DirectML
+    // (e.g. Linux), and MIGraphX/Optimized/Auto without MIGraphX (-> Hip, then DirectML).
     backend_ = BackendForProfile(effective);
+#ifndef USE_MIGRAPHX
+    if (effective == Profile::MIGraphX) {
+        std::cout << "[warn] explicit profile: MIGraphX, but the AMDGPU EP was built without the MIGraphX"
+                  << " backend; using " << ToString(backend_) << " instead." << std::endl;
+    }
+#endif
 
     // A routed backend that failed to load fails session creation with its stored load error,
     // whether it was chosen explicitly or by Auto.
@@ -449,7 +463,12 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
             create_hip_backend();
             break;
         case Backend::MIGraphX:
+#ifdef USE_MIGRAPHX
             create_migraphx_backend();
+#else
+            // Unreachable (BackendForProfile never yields MIGraphX here); fails with "not built".
+            create_backend(Backend::MIGraphX);
+#endif
             break;
     }
 }

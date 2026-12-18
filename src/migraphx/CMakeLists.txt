@@ -70,7 +70,7 @@ if(WIN32)
         "$<TARGET_FILE_DIR:migraphx::migraphx>/migraphx_tf.dll"
         "$<TARGET_FILE_DIR:migraphx::migraphx>/migraphx_tf.pdb")
 
-    foreach(_file ${MGX_FILES} ${HIP_FILES})
+    foreach(_file ${MGX_FILES})
         add_custom_command(TARGET migraphx-ep
             POST_BUILD
             COMMAND ${CMAKE_COMMAND} -P ${PROJECT_SOURCE_DIR}/cmake/CopyIfExists.cmake "${_file}" "$<TARGET_FILE_DIR:migraphx-ep>")
@@ -84,6 +84,8 @@ if(WIN32)
 
     install(FILES $<TARGET_PDB_FILE:migraphx-ep> ${_install_files}
             DESTINATION "." OPTIONAL)
+
+    deploy_hip_runtime(migraphx-ep)
 else()
     set_property(TARGET migraphx-ep APPEND_STRING
             PROPERTY LINK_FLAGS "-Xlinker --version-script=${PROJECT_SOURCE_DIR}/src/migraphx/version_script.lds -Xlinker --gc-sections")

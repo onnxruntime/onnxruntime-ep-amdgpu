@@ -54,10 +54,9 @@ endif()
 option(USE_MIGRAPHX "Build the MIGraphX Execution Provider" ON)
 option(USE_HIP "Build the HIP (morphizen) backend shim" ON)
 
-if(USE_AMDGPU)
-    # The AMDGPU wrapper always needs the MIGraphX backend, so force it on.
-    # DirectML and HIP stay optional and follow their configured values above.
-    set(CACHE{USE_MIGRAPHX} TYPE BOOL FORCE VALUE ON)
-endif()
+# The AMDGPU wrapper loads its backends (MIGraphX, DirectML, HIP) at runtime and
+# each one is optional, so USE_MIGRAPHX is no longer forced on with USE_AMDGPU.
+
+include(cmake/DeployHipRuntime.cmake)
 
 add_subdirectory(src)

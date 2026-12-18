@@ -55,7 +55,9 @@ namespace {
 #ifdef USE_DML
 constexpr auto directmlBackend{LIBRARY_PREFIX ORT_TSTR("directx-backend") LIBRARY_SUFFIX};
 #endif
+#ifdef USE_MIGRAPHX
 constexpr auto migraphxBackend{LIBRARY_PREFIX ORT_TSTR("migraphx-backend") LIBRARY_SUFFIX};
+#endif
 constexpr auto hipBackend{LIBRARY_PREFIX ORT_TSTR("hip-backend") LIBRARY_SUFFIX};
 
 // One amdgpu-ep.dll can be registered under several EP names (the WinML package advertises
@@ -251,7 +253,9 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
     dml_backend_.load_error = "the AMDGPU EP was not built with DirectML support";
 #endif
 
-#ifdef _WIN32  
+#if defined(_WIN32) && defined(USE_MIGRAPHX)
+    // Only read by MIGraphX (migraphx.dll), so not set at all when the backend is not built.
+    //
     // MIGraphX keeps its INT4 M=1 GEMV fusion off by default; turn it on for this EP.
     //
     // This must be set HERE, before the backend is loaded, and not from inside
@@ -291,12 +295,17 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
     // under the Win32k-disable mitigation of the WebNN Compiler process. DirectML-only there,
     // and deliberately so, hence no load attempt and no warning.
     constexpr auto kSkippedVirtual{"not loaded in a virtual-device (WebNN compiler) process"};
+#ifdef USE_MIGRAPHX
     if (allow_virtual) {
         mgx_backend_.load_error = kSkippedVirtual;
     } else {
         LoadBackend(mgx_backend_, Backend::MIGraphX, migraphxBackend, kMIGraphXBackend,
             ort_api_base, default_logger);
     }
+#else
+    // Not built: no slot, no load attempt, so no "failed to load migraphx-backend" warning
+    // either; FindBackend() reports it as unavailable.
+#endif
 
     // hip (morphizen) backend: only present when built with USE_HIP.
 #ifdef USE_HIP
@@ -310,10 +319,17 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
     hip_backend_.load_error = "the AMDGPU EP was not built with hip support";
 #endif
 
+#ifdef USE_MIGRAPHX
     if (!dml_backend_.IsLoaded() && !mgx_backend_.IsLoaded() && !hip_backend_.IsLoaded()) {
         THROW("no AMDGPU EP backend could be loaded. DirectML: ", dml_backend_.load_error,
             "; MIGraphX: ", mgx_backend_.load_error, "; hip: ", hip_backend_.load_error);
     }
+#else
+    if (!dml_backend_.IsLoaded() && !hip_backend_.IsLoaded()) {
+        THROW("no AMDGPU EP backend could be loaded. DirectML: ", dml_backend_.load_error,
+            "; hip: ", hip_backend_.load_error);
+    }
+#endif
 
     for (const BackendLibrary* backend : {&dml_backend_, &hip_backend_}) {
         if (backend->IsLoaded()) {
@@ -364,7 +380,17 @@ const BackendLibrary& ProviderFactory::FindBackend(Backend backend) const noexce
         case Backend::MIGraphX:
             break;
     }
+#ifdef USE_MIGRAPHX
     return mgx_backend_;
+#else
+    // MIGraphX not built: an always-empty slot whose load error fails any session routed here.
+    // Not reached in practice: BackendForProfile() never yields MIGraphX in this build.
+    struct NotBuiltBackend : BackendLibrary {
+        NotBuiltBackend() { load_error = "the AMDGPU EP was not built with MIGraphX support"; }
+    };
+    static const NotBuiltBackend kMgxNotBuilt;
+    return kMgxNotBuilt;
+#endif
 }
 
 Ort::Status ProviderFactory::CreateBackend(Backend backend, gsl::span<const OrtHardwareDevice* const> devices,

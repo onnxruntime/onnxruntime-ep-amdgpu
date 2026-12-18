@@ -54,7 +54,7 @@ private:
     telemetry::GetBackendDataFn backend_get_telemetry_{};
 
     std::string ep_name_;
-    Backend backend_{Backend::MIGraphX};
+    Backend backend_{kDefaultGpuBackend};
     std::optional<telemetry::Logger> telemetry_;
     mutable std::once_flag telemetry_once_;
     const Ort::Logger logger_{};

@@ -30,12 +30,19 @@ if(MSVC)
     target_link_libraries(amdgpu-ep PRIVATE delayimp)
 endif()
 
-# Expose USE_HIP / USE_DML so the source can gate the optional backend loads.
+# Expose USE_HIP / USE_DML / USE_MIGRAPHX so the source can gate the optional backend
+# loads and route away from backends that are not built.
 target_compile_definitions(amdgpu-ep PRIVATE $<$<BOOL:${USE_HIP}>:USE_HIP>)
 target_compile_definitions(amdgpu-ep PRIVATE $<$<BOOL:${USE_DML}>:USE_DML>)
+target_compile_definitions(amdgpu-ep PRIVATE $<$<BOOL:${USE_MIGRAPHX}>:USE_MIGRAPHX>)
 
-target_include_directories(amdgpu-ep PRIVATE
-        $<TARGET_PROPERTY:migraphx-ep,INTERFACE_INCLUDE_DIRECTORIES>)
+# Only the header-only mgx_options.h (provider option names) is used from the
+# MIGraphX backend sources, and only when the MIGraphX backend is built
+# (gpu_ep.cc includes it under USE_MIGRAPHX).
+if(USE_MIGRAPHX)
+    target_include_directories(amdgpu-ep PRIVATE
+            ${PROJECT_SOURCE_DIR}/src/migraphx)
+endif()
 
 # The directml-ep target only exists when USE_DML is on (Windows)
 if(USE_DML)
@@ -50,6 +57,10 @@ if(WIN32)
             DESTINATION ".")
     install(FILES $<TARGET_PDB_FILE:amdgpu-ep>
             DESTINATION "." OPTIONAL)
+
+    # Ship the HIP runtime with the wrapper itself (it queries the ASIC via HIP),
+    # independent of whether the MIGraphX backend is built.
+    deploy_hip_runtime(amdgpu-ep)
 
 else()
     set_property(TARGET amdgpu-ep APPEND_STRING
