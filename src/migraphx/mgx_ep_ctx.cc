@@ -7,6 +7,8 @@
 
 #include "mgx_ep_ctx.h"
 
+#include "hip/capture_lock.h"
+
 namespace mgx_ep {
 
 namespace {
@@ -207,7 +209,10 @@ EpContextNodeReader::EpContextNodeReader(const ApiPtrs& api_ptrs, const Ort::Con
                 THROW_IF(!ofs, "failed to create temporary MXR file: " + temp_path.string());
                 ofs.write(ep_cache_context.data(), static_cast<std::streamsize>(ep_cache_context.size()));
             }
-            program_ = migraphx::load(temp_path.string().c_str());
+            {
+                const auto capture_lock{hip::CaptureSharedLock()};
+                program_ = migraphx::load(temp_path.string().c_str());
+            }
             fs::remove(temp_path);
         } catch (const std::exception& e) {
             fs::remove(temp_path);  // cleanup on failure
@@ -230,6 +235,7 @@ EpContextNodeReader::EpContextNodeReader(const ApiPtrs& api_ptrs, const Ort::Con
 
         THROW_IF(!exists(mxr_path), "the MXR cache file does not exist: " + mxr_path.string());
         try {
+            const auto capture_lock{hip::CaptureSharedLock()};
             program_ = migraphx::load(mxr_path.string().c_str());
         } catch (const std::exception&) {
             THROW("loading MXR file failed: " + mxr_path.string());

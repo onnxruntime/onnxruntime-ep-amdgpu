@@ -3,6 +3,7 @@
 
 #include <gsl/gsl>
 
+#include "hip/capture_lock.h"
 #include "hip/data_transfer.h"
 #include "hip/utils.h"
 
@@ -55,6 +56,13 @@ Ort::Status DataTransfer::CopyTensors(const std::vector<Ort::ConstValue>& src_te
         if (dst_data == nullptr || src_data == nullptr || bytes == 0) {
             // Nothing valid to copy (e.g. MIGraphX-owned initializer not backed here).
             continue;
+        }
+
+        // The synchronous (null-stream) copies below are capture-unsafe.
+        std::shared_lock<std::shared_mutex> capture_lock;
+        if (stream_handle == nullptr &&
+            (dst_device_type == OrtMemoryInfoDeviceType_GPU || src_device_type == OrtMemoryInfoDeviceType_GPU)) {
+            capture_lock = CaptureSharedLock();
         }
 
         if (dst_device_type == OrtMemoryInfoDeviceType_GPU) {
