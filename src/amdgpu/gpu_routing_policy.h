@@ -61,8 +61,10 @@ inline bool is_webnn(const std::optional<std::string>& model_fw) {
 //   2. kArchModelBackend (arch prefix + model_arch) override, if any row matches
 //   3. HIP-enabled gfx115x / gfx117x + present model_arch -> Hip
 //      (gfx115* and gfx117*. OGA gen/LLM hint; any non-empty value. Not a kLlmModelArch scan.)
-//   4. gfx11 and newer                -> MIGraphX (kDefaultGpuProfile: Hip when MIGraphX is not built)
-//   5. everything below gfx11 (gfx9/gfx10) -> DirectML
+//   4. gfx11 / gfx12 + present model_arch (OGA) -> DirectML
+//      (gfx115x/gfx117x already took step 3 when HIP is built, so on gfx11 this is the non-APU parts)
+//   5. gfx11 and newer                -> MIGraphX (kDefaultGpuProfile: Hip when MIGraphX is not built)
+//   6. everything below gfx11 (gfx9/gfx10) -> DirectML
 // Override rows that pin MIGraphX are compiled out of kArchModelBackend when it is not built.
 inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_hash, bool is_webnn,
                               Profile profile) {
@@ -84,7 +86,11 @@ inline Profile select_backend(std::string_view gfx, std::uint64_t arch_model_has
         return Profile::Hip;
     }
 #endif
-    // 4-5. Prefix buckets. gfx117 without model_arch still matches gfx11 → default GPU backend
+    // 4. OGA (present model_arch) on gfx12 and on the remaining gfx11 (non-APU: gfx115x/gfx117x
+    //    took step 3 when HIP is built) -> DirectX.
+    if (starts_with(gfx, "gfx12") && arch_model_hash != kNoModelArch) return Profile::DirectX;
+    if (starts_with(gfx, "gfx11") && arch_model_hash != kNoModelArch) return Profile::DirectX;
+    // 5-6. Prefix buckets. gfx117 without model_arch still matches gfx11 → default GPU backend
     //      (MIGraphX, or Hip when MIGraphX is not built).
     if (starts_with(gfx, "gfx11")) return kDefaultGpuProfile;  // RDNA3 / RDNA3.5
     if (starts_with(gfx, "gfx12")) return kDefaultGpuProfile;  // RDNA4

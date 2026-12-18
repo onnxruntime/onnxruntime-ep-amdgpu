@@ -43,6 +43,22 @@ public:
     void* AllocImpl(size_t size, AllocatorRoundingMode roundingMode);
     void FreeImpl(void* p);
 
+    // Operator temporary resources at or above this size bypass the bucket pool and
+    // use the single shared buffer returned by GetSharedTemporaryResource.
+    static constexpr uint64_t c_sharedTemporaryResourceThreshold = 64ull * 1024 * 1024;
+
+    // Returns a buffer of at least `size` bytes for use as an operator's temporary
+    // resource. One buffer is shared by every dispatch (they execute in order on one
+    // queue, and temporary contents do not outlive a dispatch) and it only grows.
+    //
+    // The bucket pool is a poor fit for large temporaries: it rounds each request up to
+    // a power of two and keeps every bucket forever, so a fused graph whose temporary
+    // scales with the input (an LLM prefill needs ~1.6 MB per prompt token) ends up
+    // holding a 1 GB, 2 GB, 4 GB and 8 GB bucket at once after a few different prompt
+    // lengths. That exceeds the VRAM budget of a 16 GB adapter and every later dispatch
+    // pages. A single exact-size buffer holds only the largest temporary seen so far.
+    ID3D12Resource* GetSharedTemporaryResource(uint64_t size);
+
 
 private:
     static const uint32_t c_minResourceSizeExponent = 16; // 2^16 = 64KB
@@ -72,6 +88,9 @@ private:
     D3D12_RESOURCE_STATES m_initialState;
 
     std::vector<Bucket> m_pool;
+
+    Microsoft::WRL::ComPtr<DmlResourceWrapper> m_sharedTemporary;
+    uint64_t m_sharedTemporarySize = 0;
     size_t m_currentAllocationId = 0;
     uint64_t m_currentResourceId = 0;
 

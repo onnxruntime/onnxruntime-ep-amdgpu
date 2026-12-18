@@ -15,8 +15,10 @@
 namespace gpu_ep {
 
 struct ExecutionProvider : OrtEp, ApiPtrs {
+    // devices are the hardware devices selected for this EP; may be empty.
     ExecutionProvider(ProviderFactory& factory, std::string_view ep_name,
-        const Ort::ConstSessionOptions& session_options, const OrtLogger* logger);
+        gsl::span<const OrtHardwareDevice* const> devices, const Ort::ConstSessionOptions& session_options,
+        const OrtLogger* logger);
     ~ExecutionProvider();
 
 private:
