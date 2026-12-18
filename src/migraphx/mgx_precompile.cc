@@ -409,6 +409,20 @@ Ort::Status CompileMissingPrograms(const PrecompilePlan& plan, const Map<std::si
     return STATUS_OK;
 }
 
+std::vector<std::pair<hash::ShapeKey, std::size_t>> SymbolicBucketTargets(const PrecompilePlan& plan,
+    const Map<std::size_t>& input_name_indices)
+{
+    const auto& [eligible, bucketed, batch_sizes, shapes_by_name]{plan};
+    std::vector<std::pair<hash::ShapeKey, std::size_t>> result;
+    if (!eligible || !bucketed || !symbolic_batch_enabled()) {
+        return result;
+    }
+    for (const auto& t : build_plan_targets(bucketed, batch_sizes, shapes_by_name, input_name_indices)) {
+        result.emplace_back(t.key, t.batch_size);
+    }
+    return result;
+}
+
 migraphx::program SelectDefaultProgram(const CachedPrograms& cached_programs, bool bucketed,
     const std::vector<std::size_t>& batch_sizes, const Map<std::vector<std::int64_t>>& shapes_by_name,
     const Map<std::size_t>& input_name_indices)
