@@ -510,6 +510,16 @@ struct ComputeState {
     // and the hot path skips the get_parameter_shapes() rebuild. Dropped per-hash on
     // recompile, alongside the binding caches.
     std::unordered_map<ShapeKey, migraphx::program_parameter_shapes> cached_param_shapes{};
+
+    // Symbolic-batch program (ORT_MIGRAPHX_SYMBOLIC_BATCH=1): one program registered under
+    // every bucket key.  With hipGraph or coalesce_io it runs on the staging path at its
+    // bucket's batch, so the staging code needs the batch of each key and the non-batch dims
+    // of each input to give the program's dynamic inputs a fixed shape.  Empty otherwise.
+    std::unordered_map<ShapeKey, std::size_t> symbolic_bucket_batch{};
+    Map<std::vector<std::int64_t>> symbolic_base_shapes{};
+    // By MIGraphX output index: true when the output has the symbolic batch, i.e. its
+    // #output_N parameter is a max-batch buffer the bucket's rows are written to the start of.
+    std::vector<bool> symbolic_output_batched{};
 };
 
 struct EpContextComputeState {

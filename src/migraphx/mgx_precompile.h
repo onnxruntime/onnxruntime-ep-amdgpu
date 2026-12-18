@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <migraphx/migraphx.hpp>
@@ -61,6 +62,11 @@ Ort::Status CompileMissingPrograms(const PrecompilePlan& plan, const Map<std::si
     bool disable_compiled_model_caching,
     const fs::path& model_path, const fs::path& external_data_dir, const fs::path& cache_dir,
     const std::string& mxr_prefix);
+
+// With ORT_MIGRAPHX_SYMBOLIC_BATCH=1 and a bucketed plan, the (key, batch size) of every
+// bucket the one symbolic program is registered under; empty otherwise.
+std::vector<std::pair<hash::ShapeKey, std::size_t>> SymbolicBucketTargets(const PrecompilePlan& plan,
+    const Map<std::size_t>& input_name_indices);
 
 // Pick the default program to install on ComputeState after load/compile.
 migraphx::program SelectDefaultProgram(const CachedPrograms& cached_programs, bool bucketed,

@@ -329,7 +329,9 @@ bool WarmupAndCaptureHipGraphCommon(ComputeState& cs, hipStream_t stream,
     ZeroScratchFor(cs, shape_key, stream);
     HIP_CALL_THROW(hipStreamSynchronize(stream));
 
-    const std::size_t compiled_batch{
+    // A symbolic-batch program's inputs are dynamic; it runs at this key's bucket batch.
+    const std::size_t sym_batch{SymbolicBatchFor(cs, shape_key)};
+    const std::size_t compiled_batch{sym_batch > 0 ? sym_batch :
         InferCompiledBatchFromParams(program.get_parameter_shapes(), cs.input_name_indices)};
     const int post_warmin{PostCaptureWarminFor(compiled_batch)};
 
@@ -582,6 +584,32 @@ int ComputeOutputIndex(std::string_view name) {
     return value;
 }
 
+std::size_t SymbolicBatchFor(const ComputeState& cs, ShapeKey shape_key)
+{
+    if (cs.symbolic_bucket_batch.empty()) {
+        return 0;
+    }
+    const auto it{cs.symbolic_bucket_batch.find(shape_key)};
+    return it == cs.symbolic_bucket_batch.end() ? 0 : it->second;
+}
+
+migraphx::shape BucketParamShape(const ComputeState& cs, std::string_view name,
+    const migraphx::shape& shape, std::size_t batch)
+{
+    if (batch == 0 || !shape.dynamic()) {
+        return shape;
+    }
+    const auto it{cs.symbolic_base_shapes.find(std::string{name})};
+    if (it == cs.symbolic_base_shapes.end()) {
+        return shape;
+    }
+    std::vector<std::size_t> lens{batch};
+    for (const auto d : it->second) {
+        lens.push_back(static_cast<std::size_t>(d));
+    }
+    return migraphx::shape{shape.type(), lens};
+}
+
 // Ensure `slot` holds a buffer of at least `shape` bytes and return its bind info.
 // (Re)allocates when missing or grown; plain hipMalloc (not hipMallocAsync) keeps
 // these out of the stream-ordered pool.  Fresh/grown buffers are zeroed; callers
@@ -682,7 +710,8 @@ static std::size_t StagingBytesFor(const ComputeState& cs, const migraphx::shape
 // one set of staging buffers, a program compiled for a longer sequence needs more
 // than the allocation the first one sized.
 static bool StagingCoversShapes(const ComputeState& cs,
-    const migraphx::program_parameter_shapes& param_shapes, const DynamicBatchContext& dyn)
+    const migraphx::program_parameter_shapes& param_shapes, const DynamicBatchContext& dyn,
+    std::size_t sym_batch)
 {
     for (const auto& name : param_shapes.names()) {
         if (std::string_view{name} == kScratchParam) {
@@ -701,7 +730,8 @@ static bool StagingCoversShapes(const ComputeState& cs,
         if (it == map.end()) {
             return false;  // a parameter this allocation never saw
         }
-        if (StagingBytesFor(cs, param_shapes[name], dyn) > it->second.size_bytes) {
+        if (StagingBytesFor(cs, BucketParamShape(cs, name, param_shapes[name], sym_batch), dyn) >
+            it->second.size_bytes) {
             return false;
         }
     }
@@ -714,7 +744,7 @@ static bool StagingCoversShapes(const ComputeState& cs,
 // sizing it that way is what keeps the per-call H2D proportional to the batch that
 // was actually requested rather than to the largest bucket.
 static std::size_t PackedArenaBytes(const ComputeState& cs,
-    const migraphx::program_parameter_shapes& param_shapes)
+    const migraphx::program_parameter_shapes& param_shapes, std::size_t sym_batch)
 {
     std::size_t bytes{0};
     for (const auto& name : param_shapes.names()) {
@@ -723,7 +753,7 @@ static std::size_t PackedArenaBytes(const ComputeState& cs,
         if (cs.input_name_indices.count(std::string{name}) == 0) {
             continue;
         }
-        bytes += AlignUp(param_shapes[name].bytes(), kArenaAlign);
+        bytes += AlignUp(BucketParamShape(cs, name, param_shapes[name], sym_batch).bytes(), kArenaAlign);
     }
     return bytes;
 }
@@ -752,6 +782,8 @@ void AllocateStaging(ComputeState& cs,
     const migraphx::program_parameter_shapes& param_shapes, hipStream_t stream,
     const DynamicBatchContext& dyn, ShapeKey shape_key)
 {
+    // A symbolic-batch program's inputs are dynamic; size them at this key's bucket batch.
+    const std::size_t sym_batch{SymbolicBatchFor(cs, shape_key)};
     if (cs.staging_allocated) {
         // The coverage scan walks every program parameter and builds a std::string per
         // name, and TryStaging calls this on EVERY staging inference -- so run it only
@@ -765,7 +797,7 @@ void AllocateStaging(ComputeState& cs,
         if (proven || (!cs.coresident_programs && cs.hip_graph_enable)) {
             return;
         }
-        if (StagingCoversShapes(cs, param_shapes, dyn)) {
+        if (StagingCoversShapes(cs, param_shapes, dyn, sym_batch)) {
             cs.staging_verified_key = shape_key;
             return;
         }
@@ -804,7 +836,7 @@ void AllocateStaging(ComputeState& cs,
     // deliberately kept out of cs.staging_inputs so nothing can hand out a pointer
     // into another bucket's arena.
     if (cs.coalesce_io) {
-        EnsureCoalesceHostBuffer(cs, PackedArenaBytes(cs, param_shapes), stream);
+        EnsureCoalesceHostBuffer(cs, PackedArenaBytes(cs, param_shapes, sym_batch), stream);
         cs.staging_inputs_coalesced = true;
     } else {
         for (const auto& name : param_shapes.names()) {
@@ -813,7 +845,8 @@ void AllocateStaging(ComputeState& cs,
                 continue;  // scratch is owned separately
             }
             if (cs.input_name_indices.count(param_name) > 0) {
-                cs.staging_inputs.emplace(param_name, alloc_buffer(param_shapes[name]));
+                cs.staging_inputs.emplace(param_name,
+                    alloc_buffer(BucketParamShape(cs, name, param_shapes[name], sym_batch)));
             }
         }
     }
@@ -1090,6 +1123,15 @@ StagingBindResult BindStagingParams(ComputeState& cs,
     result.hybrid.eligible = true;
     result.hybrid.inputs_pointer_stable = true;
 
+    // Symbolic-batch program: bind its dynamic inputs at this bucket's batch.  Its outputs
+    // stay bound at their max-batch parameter shapes (the program writes the bucket's rows to
+    // the start), so the ORT side sees them as {batch, ...} and the hybrid path, which backs
+    // ORT outputs with these buffers, cannot be used.
+    const std::size_t sym_batch{SymbolicBatchFor(cs, shape_key)};
+    if (sym_batch > 0) {
+        result.hybrid.eligible = false;
+    }
+
     // Coalesced inputs get an arena of their own, created the first time this bucket
     // binds and sized from this bucket's shapes.  Keeping it per bucket is what lets the
     // gather transfer only the requested batch's bytes; the shared pinned host buffer
@@ -1098,7 +1140,7 @@ StagingBindResult BindStagingParams(ComputeState& cs,
     if (cs.coalesce_io) {
         auto& arena{cs.coalesce_arenas[shape_key]};
         if (arena.dev == nullptr) {
-            arena.bytes = PackedArenaBytes(cs, param_shapes);
+            arena.bytes = PackedArenaBytes(cs, param_shapes, sym_batch);
             if (arena.bytes > 0) {
                 // Stream-ordered (released with hipFreeAsync in FreeStaging).  The zero
                 // fill gives padded rows a defined value before the first replay.
@@ -1116,7 +1158,7 @@ StagingBindResult BindStagingParams(ComputeState& cs,
         const std::string param_name{name};
         if (const auto idx_it{cs.input_name_indices.find(param_name)};
             idx_it != cs.input_name_indices.end()) {
-            const auto in_shape{param_shapes[name]};
+            const auto in_shape{BucketParamShape(cs, name, param_shapes[name], sym_batch)};
 
             // Coalesced: carve the next arena slot.  Otherwise take the input's own
             // staging buffer.  PackedArenaBytes walks the parameters in this same order,
@@ -1197,15 +1239,24 @@ StagingBindResult BindStagingParams(ComputeState& cs,
             result.bound_output_data.push_back(stage_it->second.data);
             // Precompute the ORT (int64) bucket shape so the per-call output copy
             // does not rebuild it every inference (it only slices it when padding).
-            const auto out_lens{out_shape.lengths()};
+            auto out_lens{out_shape.lengths()};
+            std::size_t out_bytes{out_shape.bytes()};
+            // A symbolic-batch output's parameter is a max-batch buffer holding this bucket's
+            // rows at its start: report it as {sym_batch, ...}.
+            if (sym_batch > 0 && mgx_index < cs.symbolic_output_batched.size() &&
+                cs.symbolic_output_batched[mgx_index] && !out_lens.empty() &&
+                out_lens.front() > sym_batch) {
+                out_bytes = out_bytes / out_lens.front() * sym_batch;
+                out_lens.front() = sym_batch;
+            }
             result.bound_output_ort_shapes.emplace_back(out_lens.begin(), out_lens.end());
             // Precompute bytes-per-row (axis 0) so the batch slice avoids a per-call
             // division when shrinking a padded output to the requested batch.
             result.bound_output_row_bytes.push_back(
-                !out_lens.empty() && out_lens.front() > 0 ? out_shape.bytes() / out_lens.front()
-                                                          : out_shape.bytes());
+                !out_lens.empty() && out_lens.front() > 0 ? out_bytes / out_lens.front()
+                                                          : out_bytes);
             // Precompute the total byte count so the per-call copy skips shape.bytes().
-            result.bound_output_bytes.push_back(out_shape.bytes());
+            result.bound_output_bytes.push_back(out_bytes);
             result.hybrid.outputs.push_back(CachedDirectOutput{
                 param_name, mgx_index, ort_index, out_shape,
                 std::vector<std::int64_t>{out_lens.begin(), out_lens.end()}});
