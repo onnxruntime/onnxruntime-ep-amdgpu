@@ -45,6 +45,7 @@ private:
 
     void LogTelemetry(const Ort::ConstGraph& graph) const noexcept;
 
+    bool hip_budget_{};
     ProviderFactory& factory_;
     OrtEp* backend_ep_{};
     // Backend factory that created this EP's backend_ep_, and that backend's telemetry

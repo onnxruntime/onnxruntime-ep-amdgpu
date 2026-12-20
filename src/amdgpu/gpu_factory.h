@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <utility>
 
 #include "gpu_allocator.h"
@@ -61,6 +62,9 @@ struct ProviderFactory : OrtEpFactory, ApiPtrs {
     [[nodiscard]] telemetry::FileWriter& TelemetryWriter() noexcept { return telemetry_writer_; }
 
     [[nodiscard]] const char* GetVersion() const;
+    Ort::Status CheckHipBudget(const OrtHardwareDevice* device, int ordinal);
+    Ort::Status CreateBudgetAllocator(OrtEp& ep, OrtEpFactory& owner,
+        const OrtMemoryInfo* info, OrtAllocator** out) noexcept;
 
 private:
     [[nodiscard]] const char* GetVendor() const;
@@ -119,6 +123,12 @@ private:
     BackendLibrary dml_backend_;
     BackendLibrary mgx_backend_;
     BackendLibrary hip_backend_;
+
+    // Only HIP budget allocators are session-owned. ORT returns them via
+    // the umbrella factory after the creating EP may already be gone.
+    mutable std::mutex budget_mutex_;
+    std::map<int, bool> hip_budget_support_;  // Verified ordinal in this factory's HIP backend.
+    mutable std::map<OrtAllocator*, OrtEpFactory*> budget_allocators_;
 
     // Backends that can contribute custom op schemas. Filled as each backend
     // factory is created, so it only holds backends that were built and loaded.

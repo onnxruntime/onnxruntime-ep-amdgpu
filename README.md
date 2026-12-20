@@ -187,6 +187,25 @@ To upload built wheels to a PyPI repository:
 ```
 
 
+### Model memory budgets
+
+For GenAI text generation, set `model.device_memory_budget_bytes` before
+loading the model. Select the HIP profile explicitly on one device for every
+participating session. Auto does not opt in. MIGraphX, DirectML and WebNN do
+not implement this request. Sessions without a budget use their normal routes.
+
+GenAI sends a model ID, total bytes and shape limits in private ORT session
+entries on the decoder. The other sessions join using the model ID. AMDGPU
+verifies the selected physical device, checks the loaded HIP backend's
+capability once per device, and forwards the request to HIP.
+
+Compile `tools/test_hip_budget.cpp` as C++20 against the ONNX Runtime headers
+and library used by the plugin. Run the executable with one visible GPU and the
+full path of the staged AMDGPU library. The optional second argument sets the
+ORT registration name. The test exercises two accounts, an ordinary session,
+cross-thread allocation and release, invalid requests, a failed session load
+and recreation in reverse order.
+
 ## Project Structure
 
 ```
