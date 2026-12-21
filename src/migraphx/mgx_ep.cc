@@ -1349,7 +1349,10 @@ try {
     std::size_t largest_batch{0};
     ShapeKey largest_key{};
     for (auto& [key, prog] : cs.cached_programs) {
-        if (const auto b{prog_batch(prog)}; largest == nullptr || b > largest_batch) {
+        // A symbolic-batch program has dynamic inputs; its batch is the bucket's.
+        const std::size_t sym_batch{SymbolicBatchFor(cs, key)};
+        if (const auto b{sym_batch > 0 ? sym_batch : prog_batch(prog)};
+            largest == nullptr || b > largest_batch) {
             largest_batch = b;
             largest = &prog;
             largest_key = key;
@@ -1368,9 +1371,13 @@ try {
     // Capture the staging graph for each compiled bucket, caching the per-shape param
     // shapes and staging bind so the hot path reuses them (no per-call rebuild/rebind).
     std::size_t prewarmed{0};
+    std::size_t prewarmed_symbolic{0};
     for (auto& [shape_key, prog] : cs.cached_programs) {
-        // Dynamic-output programs always run eagerly, so there is no graph or staging to prewarm.
-        if (program_has_dynamic_outputs(prog)) {
+        // Dynamic-output programs run eagerly, so there is no graph or staging to prewarm.  The
+        // exception is a symbolic-batch program's bucket: it runs on the staging path at the
+        // bucket's batch, so each bucket gets its own graph of the shared program.
+        const bool symbolic{SymbolicBatchFor(cs, shape_key) > 0};
+        if (program_has_dynamic_outputs(prog) && !symbolic) {
             continue;
         }
         auto ps_it{cs.cached_param_shapes.find(shape_key)};
@@ -1396,14 +1403,17 @@ try {
             break;
         }
         ++prewarmed;
+        if (symbolic) {
+            ++prewarmed_symbolic;
+        }
     }
 
     (void)hipStreamSynchronize(stream);
     (void)hipStreamDestroy(stream);
 
     ORT_CXX_LOGF_NOEXCEPT(logger_, ORT_LOGGING_LEVEL_INFO,
-        "[mgx-prewarm] captured %zu/%zu compiled hipGraph bucket(s) at load (%s)",
-        prewarmed, cs.cached_programs.size(),
+        "[mgx-prewarm] captured %zu/%zu compiled hipGraph bucket(s) at load, %zu symbolic-batch (%s)",
+        prewarmed, cs.cached_programs.size(), prewarmed_symbolic,
         force_staging ? "staging path forced: direct/hybrid disabled"
                       : "staging graphs only: direct-bind kept for exact buckets");
 } catch (const std::exception& e) {
@@ -1687,6 +1697,29 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
             if (pre_bucketed) {
                 compute_state.compiled_batch_sizes = pre_batch_sizes;
                 compute_state.has_dynamic_batch = true;
+                // A symbolic-batch program is registered under every bucket key.  Record each
+                // key's batch so that with hipGraph or coalesce_io it runs on the staging path
+                // at that batch, like a per-bucket program.
+                for (const auto& [key, batch] : SymbolicBucketTargets(pre_plan, input_name_indices)) {
+                    if (const auto it{compute_state.cached_programs.find(key)};
+                        it != compute_state.cached_programs.end() && program_has_dynamic_outputs(it->second)) {
+                        compute_state.symbolic_bucket_batch.emplace(key, batch);
+                    }
+                }
+                if (!compute_state.symbolic_bucket_batch.empty()) {
+                    compute_state.symbolic_base_shapes = pre_shapes_by_name;
+                    const auto output_shapes{compute_state.program.get_output_shapes()};
+                    compute_state.symbolic_output_batched.clear();
+                    for (const auto& s : output_shapes) {
+                        compute_state.symbolic_output_batched.push_back(s.dynamic());
+                    }
+                    ORT_CXX_LOGF_NOEXCEPT(logger_, ORT_LOGGING_LEVEL_INFO,
+                        "[mgx-symbolic] symbolic-batch program registered for %zu bucket(s); %s",
+                        compute_state.symbolic_bucket_batch.size(),
+                        (hip_graph_enable_ || coalesce_io_enable_)
+                            ? "runs on the staging path at its bucket's batch"
+                            : "runs eagerly at the request's batch");
+                }
             } else {
                 compute_state.has_input_shapes = true;
                 const auto output_shapes{compute_state.program.get_output_shapes()};
@@ -2668,9 +2701,15 @@ Ort::Status RunEager(ComputeState& compute_state,
                 migraphx_shape_datatype_t datatype;
                 GetMIGraphXType(tensor_type, datatype);
 
-                const auto prog_shape{param_shapes[name.c_str()]};
+                auto prog_shape{param_shapes[name.c_str()]};
                 if (datatype != prog_shape.type()) {
                     throw std::runtime_error{"NodeComputeInfo::Compute(): tensor parameter type mismatch"};
+                }
+                // Symbolic-batch program: its input shapes are dynamic, so bind the request's
+                // actual (unpadded) shape; select_module picks the matching submodule.
+                if (prog_shape.dynamic()) {
+                    const auto dims{tensor_info.GetShape()};
+                    prog_shape = migraphx::shape{datatype, std::vector<std::size_t>{dims.begin(), dims.end()}};
                 }
                 void* input_data{GetGpuInputData(compute_state, kernel_context, name, index, prog_shape, hip_stream)};
                 compute_params.add(name.c_str(), migraphx::argument{prog_shape, input_data});
@@ -2863,9 +2902,31 @@ try {
     // short-circuits the sync in FinalizeCompute, matching the per-path behavior.
     MechKind mech{MechKind::kEager};
     Ort::Status status{};
-    if (compute_state.program_has_dynamic_outputs) {
+    // A symbolic-batch program at one of its buckets: with hipGraph or coalesce_io it runs on
+    // the staging path at the bucket's batch (padded input, per-bucket graph, sliced output).
+    // Direct-bind cannot be used, since its outputs need max-batch buffers.
+    const bool symbolic_staging{compute_state.program_has_dynamic_outputs &&
+        (compute_state.hip_graph_enable || compute_state.coalesce_io) &&
+        SymbolicBatchFor(compute_state, io.shape_key) > 0};
+    if (symbolic_staging) {
+        if (auto s{TryStaging(compute_state, kernel_context, io)}) {
+            mech = MechKind::kStaging;
+            status = std::move(*s);
+        } else {
+            status = RunEager(compute_state, kernel_context, io);
+        }
+    } else if (compute_state.program_has_dynamic_outputs) {
         // hipGraph capture and staging bind fixed-size outputs, so dynamic ones run eagerly.
-        RETURN_IF(io.needs_padding,
+        // A symbolic-batch program (dynamic inputs) runs the request unpadded, so bucket
+        // padding does not apply to it.
+        bool dynamic_inputs{false};
+        for (const auto& pname : io.param_shapes->names()) {
+            if (compute_state.input_name_indices.count(pname) > 0 && (*io.param_shapes)[pname].dynamic()) {
+                dynamic_inputs = true;
+                break;
+            }
+        }
+        RETURN_IF(io.needs_padding && !dynamic_inputs,
             "MIGraphX programs with dynamic outputs do not support batch or sequence padding");
         status = RunEager(compute_state, kernel_context, io);
     } else if (auto s{TryDirectBind(compute_state, kernel_context, io)}) {

@@ -46,6 +46,16 @@ struct StaticSeqContext {
 // Returns -1 if the name is not an output parameter.
 int ComputeOutputIndex(std::string_view name);
 
+// Batch of the bucket `shape_key` runs a symbolic-batch program at, or 0 when the key is not
+// a symbolic-batch bucket.
+std::size_t SymbolicBatchFor(const ComputeState& cs, ShapeKey shape_key);
+
+// The shape a parameter is bound with for a bucket of `batch` rows: a symbolic-batch
+// program's dynamic input becomes {batch, <its non-batch dims>}.  Every other shape, and
+// every shape when batch is 0, is returned unchanged.
+migraphx::shape BucketParamShape(const ComputeState& cs, std::string_view name,
+    const migraphx::shape& shape, std::size_t batch);
+
 // Map MIGraphX #output_N onto the ORT fused-node GetOutput slot.  The compiled
 // program keeps N as its parameter index; only the ORT hook is remapped.
 inline std::size_t OrtIndexForMgxOutput(const std::vector<std::size_t>& mgx_to_ort,
