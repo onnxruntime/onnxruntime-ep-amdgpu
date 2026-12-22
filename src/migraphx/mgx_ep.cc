@@ -1471,6 +1471,8 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
     for (const auto& out : model_proto.graph().output()) {
         mgx_output_names.push_back(out.name());
     }
+    // Only onnx_string is needed from here on: free this copy of the weights before compiling.
+    model_proto = ONNX_NAMESPACE::ModelProto{};
     std::vector<std::size_t> mgx_output_to_ort;
     RETURN_IF_ERROR(BuildMgxOutputToOrt(mgx_output_names, output_name_indices, mgx_output_to_ort));
 
@@ -1594,7 +1596,7 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
             dynamic_ranges_,
             input_name_indices,
             output_name_indices,
-            onnx_string,
+            std::move(onnx_string),
             compute_mode_,
             model_path,
             effective_cache_dir,
@@ -1667,7 +1669,7 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
         RETURN_IF_ERROR(PreloadMxrPrograms(pre_plan, input_name_indices, compute_state.cached_programs,
             force_recompile_, effective_cache_dir, effective_mxr_prefix));
         if (precompile_at_load_) {
-            RETURN_IF_ERROR(CompileMissingPrograms(pre_plan, input_name_indices, onnx_string,
+            RETURN_IF_ERROR(CompileMissingPrograms(pre_plan, input_name_indices, compute_state.onnx_string,
                 compute_state.in_memory_initializers, compute_state.cached_programs, t_,
                 enable_fp16_, enable_bf16_, enable_int8_, enable_fp8_,
                 int8_calibration_cache_available_, dynamic_ranges_, exhaustive_tune_,
