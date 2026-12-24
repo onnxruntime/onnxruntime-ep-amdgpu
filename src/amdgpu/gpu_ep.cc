@@ -13,9 +13,12 @@
 #include "common/env_var.h"      // ParseEnvironmentVariableWithDefault (routing trace)
 #include "onnxruntime_env_config_keys.h"  // kOrtEnvAllowVirtualDevices (skip HIP probe on the virtual/compiler path)
 
+#include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <vector>
 #include <iostream>
 #include <string>
@@ -83,21 +86,22 @@ telemetry::Backend ToTelemetryBackend(Backend backend) noexcept {
     return telemetry::Backend::Unknown;
 }
 
-// HIP ordinal of the adapter whose LUID matches the device's "LUID" metadata; 0 when the device is
-// null, carries no LUID, or HIP does not list it. HIP and DXGI can enumerate adapters in different
+// Return the matched HIP ordinal, or the caller's fallback if the device is
+// missing or its LUID cannot be matched. HIP and DXGI can enumerate adapters in different
 // orders, so the DXGI adapter number is not a HIP ordinal.
 int HipDeviceFor(const OrtHardwareDevice* device) noexcept {
+    constexpr int fallback = 0;
     if (device == nullptr) {
-        return 0;
+        return fallback;
     }
     const char* luid_str = Ort::ConstHardwareDevice{device}.Metadata().GetValue("LUID");
     if (luid_str == nullptr) {
-        return 0;
+        return fallback;
     }
     const uint64_t luid = std::strtoull(luid_str, nullptr, 10);
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess) {
-        return 0;
+        return fallback;
     }
     for (int i = 0; i < count; ++i) {
         hipDeviceProp_t prop{};
@@ -110,7 +114,74 @@ int HipDeviceFor(const OrtHardwareDevice* device) noexcept {
             return i;
         }
     }
-    return 0;
+    return fallback;
+}
+
+std::optional<std::array<unsigned, 4>> ParsePciAddress(std::string_view address) noexcept {
+    constexpr std::array separators{':', ':', '.'};
+    std::array<unsigned, 4> fields{};
+    for (size_t i = 0; i < fields.size(); ++i) {
+        const auto length = i == separators.size() ? address.size() : address.find(separators[i]);
+        if (!length || length == std::string_view::npos)
+            return std::nullopt;
+        const auto* end = address.data() + length;
+        const auto result = std::from_chars(address.data(), end, fields[i], 16);
+        if (result.ec != std::errc{} || result.ptr != end)
+            return std::nullopt;
+        if (i < separators.size())
+            address.remove_prefix(length + 1);
+    }
+    if (fields[1] > 255 || fields[2] > 31 || fields[3] > 7)
+        return std::nullopt;
+    return fields;
+}
+
+// Budgeted sessions require positive hardware identification, including when
+// HIP visibility has been restricted to a single device.
+int HipBudgetDeviceFor(const OrtHardwareDevice& device) {
+    const auto metadata = Ort::ConstHardwareDevice{&device}.Metadata();
+    std::optional<uint64_t> luid;
+    if (const char* value = metadata.GetValue("LUID"); value && *value) {
+        uint64_t parsed = 0;
+        const auto* end = value + std::strlen(value);
+        const auto result = std::from_chars(value, end, parsed);
+        if (result.ec != std::errc{} || result.ptr != end)
+            return -1;
+        if (parsed)
+            luid = parsed;
+    }
+    std::optional<std::array<unsigned, 4>> address;
+    if (const char* value = metadata.GetValue("pci_bus_id"); value && *value) {
+        address = ParsePciAddress(value);
+        if (!address)
+            return -1;
+    }
+    int count = 0;
+    if ((!luid && !address) || hipGetDeviceCount(&count) != hipSuccess)
+        return -1;
+
+    int match = -1;
+    for (int i = 0; i < count; ++i) {
+        if (luid) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, i) != hipSuccess)
+                continue;
+            uint64_t candidate = 0;
+            std::memcpy(&candidate, prop.luid, sizeof(candidate));
+            if (candidate != *luid)
+                continue;
+        }
+        if (address) {
+            char candidate[32]{};
+            if (hipDeviceGetPCIBusId(candidate, static_cast<int>(sizeof(candidate)), i) != hipSuccess ||
+                ParsePciAddress(candidate) != address)
+                continue;
+        }
+        if (match >= 0)
+            return -1;
+        match = i;
+    }
+    return match;
 }
 
 }  // namespace
@@ -186,9 +257,14 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     // Owned, so every throw below (e.g. a session routed to an unavailable backend) releases it.
     Ort::SessionOptions local_session_options;
 
+    // This is a model-wide session request, separate from provider options.
+    // Consume it here so ordinary backends never see internal accounting keys.
+    ProviderOptions budget;
     ProviderOptions provider_options;
     for (const auto& [key, value] : config_entries) {
-        if (key.rfind(ep_prefix, 0) == 0) {
+        if (key.rfind("genai.model_budget.", 0) == 0) {
+            budget.emplace(key, value);
+        } else if (key.rfind(ep_prefix, 0) == 0) {
             provider_options.emplace(key.substr(ep_prefix.length()), value);
         } else {
             THROW_IF_ERROR(ort_api.AddSessionConfigEntry(local_session_options, key.c_str(), value.c_str()));
@@ -196,6 +272,7 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
     }
 
     const ProviderInfo info{provider_options};
+    hip_budget_ = !budget.empty();
 
     // Virtual-device / compiler-process context: the host sets env config allow_virtual_devices=1 for the WebNN
     // compiler process. On that path we MUST route to DirectX and never probe HIP — amdhip64 is delay-loaded and
@@ -230,6 +307,17 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
             dispatch_precompiled = true;
             break;
         }
+    }
+
+    int budget_ordinal = -1;
+    if (hip_budget_) {
+        if (allow_virtual || is_webnn(info.model_fw))
+            throw std::invalid_argument("HIP model budgeting does not support WebNN sessions");
+        if (info.profile != Profile::Hip || devices.size() != 1)
+            throw std::invalid_argument("HIP model budgeting requires one explicitly selected HIP device");
+        budget_ordinal = HipBudgetDeviceFor(*devices.front());
+        if (budget_ordinal < 0 || info.device_id.value_or(budget_ordinal) != budget_ordinal)
+            throw std::invalid_argument("Model budget requires a matching HIP device");
     }
 
     // Telemetry is an internal EP facility. It is enabled by default and uses the
@@ -435,9 +523,19 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
 
     // Explicit profile is honored; Auto/Optimized derives from (ASIC, model_arch). select_backend()
     // (inside route_by_heuristic) applies both, so the result covers every profile value.
-    const Profile effective = route_by_heuristic();
     // DirectML not built (e.g. Linux): DirectML/Eager profiles map to MIGraphX here.
-    backend_ = BackendForProfile(effective);
+    backend_ = hip_budget_ ? Backend::Hip : BackendForProfile(route_by_heuristic());
+
+    if (hip_budget_) {
+        THROW_IF_ERROR(factory.CheckHipBudget(devices.front(), budget_ordinal));
+        // Pin the actual ordinal even when the caller did not specify one.
+        if (!info.device_id) {
+            THROW_IF_ERROR(ort_api.AddSessionConfigEntry(local_session_options,
+                (ep_prefix + "device_id").c_str(), std::to_string(budget_ordinal).c_str()));
+        }
+        for (const auto& [key, value] : budget)
+            THROW_IF_ERROR(ort_api.AddSessionConfigEntry(local_session_options, key.c_str(), value.c_str()));
+    }
 
     // A routed backend that failed to load fails session creation with its stored load error,
     // whether it was chosen explicitly or by Auto.
@@ -537,6 +635,8 @@ Ort::Status ExecutionProvider::OnRunStart(const OrtRunOptions* run_options) cons
 
 Ort::Status ExecutionProvider::CreateAllocator(const OrtMemoryInfo* memory_info,
     OrtAllocator** allocator) const noexcept {
+    if (hip_budget_)
+        return factory_.CreateBudgetAllocator(*backend_ep_, *backend_ep_factory_, memory_info, allocator);
     // DirectML implements this on its OrtEp; migraphx and hip implement it on their factory.
     // Prefer the former, as ORT itself does. The explicit null check is needed because
     // EP_CALL_S reports a missing function pointer as success, leaving *allocator unset.

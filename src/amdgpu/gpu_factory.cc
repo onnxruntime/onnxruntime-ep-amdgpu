@@ -572,9 +572,61 @@ Ort::Status ProviderFactory::CreateAllocator(const OrtMemoryInfo* memory_info,
     return STATUS_OK;
 }
 
-void ProviderFactory::ReleaseAllocator(OrtAllocator*) const {
-    // no-op — the allocators are owned by the factory (allocators_) and shared
-    // across sessions.
+Ort::Status ProviderFactory::CheckHipBudget(const OrtHardwareDevice* device, int ordinal) {
+    std::lock_guard lock(budget_mutex_);
+    auto* hip = hip_backend_.factory;
+    if (!hip || !hip->GetSupportedDevices || !device)
+        return MAKE_STATUS(ORT_EP_FAIL, "HIP model budgeting requires a HIP device");
+    if (auto it = hip_budget_support_.find(ordinal); it != hip_budget_support_.end()) {
+        if (it->second)
+            return STATUS_OK;
+        return MAKE_STATUS(ORT_EP_FAIL, "The installed HIP EP does not support model budgeting");
+    }
+    OrtEpDevice* raw{};
+    size_t count{};
+    RETURN_IF_ERROR(hip->GetSupportedDevices(hip, &device, 1, &raw, 1, &count));
+    Ort::EpDevice selected{raw};
+    bool supports_budget = false;
+    if (count == 1 && raw && ort_api.EpDevice_Device(raw) == device) {
+        const auto* metadata = ort_api.EpDevice_EpMetadata(raw);
+        const auto* supported = metadata ? ort_api.GetKeyValue(metadata, "genai.model_budget") : nullptr;
+        supports_budget = supported && std::string_view(supported) == "true";
+    }
+    hip_budget_support_.emplace(ordinal, supports_budget);
+    if (supports_budget)
+        return STATUS_OK;
+    return MAKE_STATUS(ORT_EP_FAIL, "The installed HIP EP does not support model budgeting");
+}
+
+Ort::Status ProviderFactory::CreateBudgetAllocator(OrtEp& ep, OrtEpFactory& owner,
+    const OrtMemoryInfo* info, OrtAllocator** out) noexcept {
+    if (!ep.CreateAllocator || !owner.ReleaseAllocator)
+        return MAKE_STATUS(ORT_EP_FAIL, "HIP model budget requires a session allocator");
+    RETURN_IF_ERROR(ep.CreateAllocator(&ep, info, out));
+    if (!*out)
+        return MAKE_STATUS(ORT_EP_FAIL, "Missing HIP model allocator");
+    try {
+        std::lock_guard lock(budget_mutex_);
+        budget_allocators_.emplace(*out, &owner);
+    } catch (...) {
+        owner.ReleaseAllocator(&owner, *out);
+        *out = nullptr;
+        return MAKE_STATUS(ORT_FAIL, "Could not track HIP model allocator");
+    }
+    return STATUS_OK;
+}
+
+void ProviderFactory::ReleaseAllocator(OrtAllocator* allocator) const {
+    OrtEpFactory* owner{};
+    {
+        std::lock_guard lock(budget_mutex_);
+        auto it = budget_allocators_.find(allocator);
+        if (it == budget_allocators_.end())
+            return; // shared allocator owned by the factory
+        owner = it->second;
+        budget_allocators_.erase(it);
+    }
+    owner->ReleaseAllocator(owner, allocator);
 }
 
 Ort::Status ProviderFactory::CreateDataTransfer(OrtDataTransferImpl** data_transfer) {
