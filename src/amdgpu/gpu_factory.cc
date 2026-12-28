@@ -100,16 +100,8 @@ bool OwnsCustomOpDomains(const ProviderFactory* factory) {
     return !g_factories.empty() && g_factories.front().factory == factory;
 }
 
-// ORT 1.24 to 1.30 also asks for the domains once per OrtEpDevice under an automatic EP selection
-// policy and registers every answer, so on a machine with several GPUs only one of the requests
-// may be answered. All devices have to share one factory, because ORT rejects an explicit
-// selection of several devices otherwise, so a request does not tell which device it is for.
-//
-// Both an automatic policy and an explicit selection of all devices ask once per device in a row:
-// one request out of every device_count on a thread is answered. Creating an EP starts over, so
-// that selecting a single device works for each session. An application that selects a single
-// device for several session options on one thread before creating a session gets the domains
-// only for the first of them.
+// ORT before 1.31 asks for the domains once per device and fails on duplicates, so only one
+// request out of every device_count on a thread is answered. Creating an EP restarts the count.
 struct DomainRequests {
     const ProviderFactory* factory{};
     size_t count{};

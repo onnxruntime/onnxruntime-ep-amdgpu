@@ -126,7 +126,6 @@ private:
 
     const bool ort_drops_repeated_domains_;
 
-    // Number of OrtEpDevices this factory created.
     size_t device_count_{};
 
     OrtHardwareDevice* virtual_device_{};
