@@ -124,6 +124,11 @@ private:
     // factory is created, so it only holds backends that were built and loaded.
     std::vector<OrtEpFactory*> custom_op_backends_;
 
+    const bool ort_drops_repeated_domains_;
+
+    // Number of OrtEpDevices this factory created.
+    size_t device_count_{};
+
     OrtHardwareDevice* virtual_device_{};
 
     // Owned memory infos registered with each OrtEpDevice (a default and a pinned one per

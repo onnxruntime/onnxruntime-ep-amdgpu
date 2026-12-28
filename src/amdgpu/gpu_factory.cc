@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <iostream>
 #include <mutex>
 #include <string_view>
@@ -99,6 +100,40 @@ bool OwnsCustomOpDomains(const ProviderFactory* factory) {
     return !g_factories.empty() && g_factories.front().factory == factory;
 }
 
+// ORT 1.24 to 1.30 also asks for the domains once per OrtEpDevice under an automatic EP selection
+// policy and registers every answer, so on a machine with several GPUs only one of the requests
+// may be answered. All devices have to share one factory, because ORT rejects an explicit
+// selection of several devices otherwise, so a request does not tell which device it is for.
+//
+// Both an automatic policy and an explicit selection of all devices ask once per device in a row:
+// one request out of every device_count on a thread is answered. Creating an EP starts over, so
+// that selecting a single device works for each session. An application that selects a single
+// device for several session options on one thread before creating a session gets the domains
+// only for the first of them.
+struct DomainRequests {
+    const ProviderFactory* factory{};
+    size_t count{};
+};
+
+thread_local DomainRequests t_domain_requests;
+
+bool AnswersDomainRequest(const ProviderFactory* factory, size_t device_count) {
+    if (t_domain_requests.factory != factory) {
+        t_domain_requests = {factory, 0};
+    }
+    const bool first{t_domain_requests.count == 0};
+    t_domain_requests.count = (t_domain_requests.count + 1) % std::max<size_t>(device_count, 1);
+    return first;
+}
+
+// ORT 1.31 and later drops repeated domains itself.
+bool OrtDropsRepeatedDomains(const OrtApiBase& ort_api_base) {
+    int major{};
+    int minor{};
+    return std::sscanf(ort_api_base.GetVersionString(), "%d.%d", &major, &minor) == 2 &&
+        (major > 1 || (major == 1 && minor >= 31));
+}
+
 // On failure the slot may hold a partially loaded library; the caller resets it.
 Ort::Status OpenBackend(BackendLibrary& backend, const PathString& file, const char* registration_name,
     const OrtApiBase* ort_api_base, const OrtLogger* default_logger)
@@ -145,7 +180,8 @@ void BackendLibrary::Reset() noexcept {
 }
 
 ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_api_base, const char* ep_name, const OrtLogger* default_logger)
-    : OrtEpFactory{NegotiatedOrtApiVersion()}, ApiPtrs{api_ptrs}, default_logger_{default_logger}, ep_name_{ep_name}
+    : OrtEpFactory{NegotiatedOrtApiVersion()}, ApiPtrs{api_ptrs}, default_logger_{default_logger}, ep_name_{ep_name},
+      ort_drops_repeated_domains_{OrtDropsRepeatedDomains(*ort_api_base)}
 {
     OrtEpFactory::GetName = [](const OrtEpFactory* this_) noexcept {
         API_CALL_T(const ProviderFactory, this_, GetName, "invalid object pointer");
@@ -518,6 +554,8 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
             ort_api.ReleaseKeyValuePairs(env_cfg);
         }
     }
+    device_count_ = num_ep_devices;
+    t_domain_requests = {};
     return STATUS_OK;
 }
 
@@ -525,6 +563,7 @@ Ort::Status ProviderFactory::CreateEp(gsl::span<const OrtHardwareDevice* const> 
     gsl::span<const OrtKeyValuePairs* const> /* ep_metadata */,
     const Ort::ConstSessionOptions& session_options, const OrtLogger* logger, OrtEp* &ep)
 try {
+    t_domain_requests = {};
     ep = std::make_unique<ExecutionProvider>(*this, ep_name_, devices, session_options, logger).release();
     return STATUS_OK;
 } catch (const Ort::Exception& e) {
@@ -619,7 +658,8 @@ Ort::Status ProviderFactory::GetNumCustomOpDomains(size_t* num_domains) const {
     // -- so the union of every built backend's domains must be reported here
     // regardless of the eventual profile selection.
     *num_domains = 0;
-    if (!OwnsCustomOpDomains(this)) {
+    if (!OwnsCustomOpDomains(this) ||
+            (!ort_drops_repeated_domains_ && !AnswersDomainRequest(this, device_count_))) {
         return STATUS_OK;
     }
     for (OrtEpFactory* factory : custom_op_backends_) {
