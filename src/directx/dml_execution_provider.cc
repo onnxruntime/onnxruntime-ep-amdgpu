@@ -117,7 +117,8 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
         bool enableCpuSyncSpinning,
         bool disableMemoryArena,
         std::shared_ptr<DmlHostAccessibleAllocator>* factoryHostAllocHolder,
-        bool enableHostAccessible)
+        bool enableHostAccessible,
+        int memoryDeviceId)
         : ApiPtrs{api_ptrs},
           m_d3d12Device(d3d12Device),
           m_dmlDevice(dmlDevice),
@@ -152,7 +153,7 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
             m_native16BitShaderOpsSupported = true;
             THROW_IF_ERROR(ort_api.CreateCpuMemoryInfo(OrtDeviceAllocator, OrtMemTypeCPU, &m_cpuMemInfo));
             THROW_IF_ERROR(ort_api.CreateMemoryInfo_V2("GPU", OrtMemoryInfoDeviceType_GPU, amd::VendorId,
-                0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &m_gpuMemInfo));
+                memoryDeviceId, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &m_gpuMemInfo));
             return;
         }
 
@@ -208,7 +209,7 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
 
         THROW_IF_ERROR(ort_api.CreateCpuMemoryInfo(OrtDeviceAllocator, OrtMemTypeCPU, &m_cpuMemInfo));
         THROW_IF_ERROR(ort_api.CreateMemoryInfo_V2("GPU", OrtMemoryInfoDeviceType_GPU, amd::VendorId,
-            0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &m_gpuMemInfo));
+            memoryDeviceId, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &m_gpuMemInfo));
 
         // Host-accessible (CUSTOM/L0/WRITE_COMBINE) decode inputs are OPT-IN on the DirectML backend,
         // gated by the enableHostAccessible flag (from the ep.directml.enable_host_accessible session
@@ -244,7 +245,7 @@ PluginDmlExecutionProviderImpl::~PluginDmlExecutionProviderImpl() {
         }
         if (m_hostAccessibleSupported) {
             THROW_IF_ERROR(ort_api.CreateMemoryInfo_V2("GPUHostAccessible", OrtMemoryInfoDeviceType_GPU,
-                amd::VendorId, 0, OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator,
+                amd::VendorId, memoryDeviceId, OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator,
                 &m_hostAccessibleMemInfo));
         }
     }

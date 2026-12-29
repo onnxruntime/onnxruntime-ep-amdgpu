@@ -61,7 +61,9 @@ public:
         bool enableEpContext = false,
         // compile-only / virtual device (Track-2 AOT): device-less serialize-only generate.
         // The EP is created with no D3D12/DML device; CompileImpl serializes the graph IR only.
-        bool compileOnly = false);
+        bool compileOnly = false,
+        // Device id for the GPU memory infos (ep.directml.memory_device_id).
+        int memoryDeviceId = 0);
 
     ~ExecutionProviderPlugin();
 

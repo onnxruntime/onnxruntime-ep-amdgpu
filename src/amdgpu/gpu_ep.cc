@@ -13,8 +13,6 @@
 #include "common/env_var.h"      // ParseEnvironmentVariableWithDefault (routing trace)
 #include "onnxruntime_env_config_keys.h"  // kOrtEnvAllowVirtualDevices (skip HIP probe on the virtual/compiler path)
 
-#include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <iostream>
@@ -81,36 +79,6 @@ telemetry::Backend ToTelemetryBackend(Backend backend) noexcept {
             return telemetry::Backend::Hip;
     }
     return telemetry::Backend::Unknown;
-}
-
-// HIP ordinal of the adapter whose LUID matches the device's "LUID" metadata; 0 when the device is
-// null, carries no LUID, or HIP does not list it. HIP and DXGI can enumerate adapters in different
-// orders, so the DXGI adapter number is not a HIP ordinal.
-int HipDeviceFor(const OrtHardwareDevice* device) noexcept {
-    if (device == nullptr) {
-        return 0;
-    }
-    const char* luid_str = Ort::ConstHardwareDevice{device}.Metadata().GetValue("LUID");
-    if (luid_str == nullptr) {
-        return 0;
-    }
-    const uint64_t luid = std::strtoull(luid_str, nullptr, 10);
-    int count = 0;
-    if (hipGetDeviceCount(&count) != hipSuccess) {
-        return 0;
-    }
-    for (int i = 0; i < count; ++i) {
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
-            continue;
-        }
-        uint64_t hip_luid = 0;
-        std::memcpy(&hip_luid, prop.luid, sizeof(hip_luid));
-        if (hip_luid == luid) {
-            return i;
-        }
-    }
-    return 0;
 }
 
 }  // namespace
@@ -197,6 +165,16 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
 
     const ProviderInfo info{provider_options};
 
+    // Device id of the selected GPU (see ProviderFactory::GetDeviceId). The memory infos ORT
+    // allocates with are fixed to that GPU, so the device_id option cannot move the session.
+    const auto selected_device_id = factory.GetDeviceId(devices.empty() ? nullptr : devices.front());
+    const int device_id = selected_device_id.value_or(info.device_id.value_or(0));
+    if (info.device_id.has_value() && info.device_id != device_id) {
+        ORT_CXX_LOG_NOEXCEPT(logger_, ORT_LOGGING_LEVEL_WARNING,
+            MakeString("option device_id=", info.device_id.value(), " is ignored, the selected GPU is device ",
+                device_id).c_str());
+    }
+
     // Virtual-device / compiler-process context: the host sets env config allow_virtual_devices=1 for the WebNN
     // compiler process. On that path we MUST route to DirectX and never probe HIP — amdhip64 is delay-loaded and
     // statically imports the win32k-locked user32/gdi32, so calling hipGetDeviceProperties under the compiler-process
@@ -278,13 +256,14 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         }
         hipDeviceProp_t prop{};
         // With several selected devices the backend picks the one it runs on; route by the first.
-        const int routing_device = HipDeviceFor(devices.empty() ? nullptr : devices.front());
-        if (hipGetDeviceProperties(&prop, info.device_id.value_or(routing_device)) != hipSuccess) {
+        if (hipGetDeviceProperties(&prop, device_id) != hipSuccess) {
+            // Not a HIP device: honor an explicit profile, as DirectX can still run on it. The
+            // others default to MIGraphX, which fails below.
             if (trace) {
-                std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> MIGraphX (default)"
+                std::cout << "[amdgpu-routing] hipGetDeviceProperties failed -> " << profile_name(info.profile)
                           << std::endl;
             }
-            return Profile::MIGraphX;  // preserve the historical default on query failure
+            return info.profile;
         }
 
         Profile chosen = select_backend(prop.gcnArchName, model_arch_hash(info.model_arch),
@@ -333,12 +312,10 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
         const auto get_name = [](const std::string_view sv) {
             return std::string{"ep."}.append(kMIGraphXBackend).append(".").append(sv);
         };
-        if (info.device_id.has_value()) {
-            THROW_IF_ERROR(ort_api.AddSessionConfigEntry(
-                local_session_options,
-                get_name(mgx_ep::provider_option::kDeviceId).c_str(),
-                std::to_string(info.device_id.value()).c_str()));
-        }
+        THROW_IF_ERROR(ort_api.AddSessionConfigEntry(
+            local_session_options,
+            get_name(mgx_ep::provider_option::kDeviceId).c_str(),
+            std::to_string(device_id).c_str()));
         if (info.cache_dir.has_value()) {
             THROW_IF_ERROR(ort_api.AddSessionConfigEntry(
                 local_session_options,
@@ -441,8 +418,15 @@ ExecutionProvider::ExecutionProvider(ProviderFactory& factory, std::string_view 
 
     // A routed backend that failed to load fails session creation with its stored load error,
     // whether it was chosen explicitly or by Auto.
+    if (backend_ != Backend::DirectML) {
+        hipDeviceProp_t prop{};
+        THROW_IF(hipGetDeviceProperties(&prop, device_id) != hipSuccess,
+            "the selected GPU (device ", device_id, ") is not available in HIP");
+    }
     switch (backend_) {
         case Backend::DirectML:
+            THROW_IF_ERROR(ort_api.AddSessionConfigEntry(local_session_options,
+                "ep.directml.memory_device_id", std::to_string(device_id).c_str()));
             create_backend(Backend::DirectML);
             break;
         case Backend::Hip:

@@ -55,7 +55,9 @@ namespace dml_ep {
             std::shared_ptr<DmlHostAccessibleAllocator>* factoryHostAllocHolder = nullptr,
             // Opt-in for host-accessible (CUSTOM/L0) decode inputs (ep.directml.enable_host_accessible).
             // When false (default) the CUSTOM/L0 allocator is never built.
-            bool enableHostAccessible = false);
+            bool enableHostAccessible = false,
+            // Device id for the GPU memory infos; must match the one the wrapper registered with ORT.
+            int memoryDeviceId = 0);
 
         void ReleaseCompletedReferences();
 

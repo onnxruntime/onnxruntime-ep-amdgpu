@@ -398,7 +398,8 @@ ExecutionProviderPlugin::ExecutionProviderPlugin(
     bool enableHostAccessible,
     bool enableGraphCapture,
     bool enableEpContext,
-    bool compileOnly)
+    bool compileOnly,
+    int memoryDeviceId)
     : OrtEp{NegotiatedOrtApiVersion()}
     , ApiPtrs{api_ptrs}
     , name_{name}
@@ -457,7 +458,8 @@ ExecutionProviderPlugin::ExecutionProviderPlugin(
         false,
         false,
         factoryHostAllocHolder,
-        enableHostAccessible);
+        enableHostAccessible,
+        memoryDeviceId);
 
     m_dataTransfer = std::make_unique<DMLDataTransfer>(ApiPtrs{api_ptrs});
     m_dataTransfer->AttachExecutionProvider(m_executionProvider);

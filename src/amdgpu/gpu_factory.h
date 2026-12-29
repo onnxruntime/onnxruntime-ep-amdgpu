@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <utility>
 
 #include "gpu_allocator.h"
@@ -57,6 +58,10 @@ struct ProviderFactory : OrtEpFactory, ApiPtrs {
     OrtEpFactory* GetBackendFactory() const noexcept {
         return backend_ep_factory_;
     }
+
+    // Device id in the memory infos registered for device: its HIP ordinal, or an id past the
+    // last HIP device when HIP does not list it. Empty for a device this factory did not register.
+    [[nodiscard]] std::optional<int> GetDeviceId(const OrtHardwareDevice* device) const;
 
     [[nodiscard]] telemetry::FileWriter& TelemetryWriter() noexcept { return telemetry_writer_; }
 
@@ -124,7 +129,11 @@ private:
     // factory is created, so it only holds backends that were built and loaded.
     std::vector<OrtEpFactory*> custom_op_backends_;
 
+    // Set in the WebNN compiler process, where HIP must not be called.
+    bool allow_virtual_{};
     OrtHardwareDevice* virtual_device_{};
+
+    std::map<const OrtHardwareDevice*, int> device_ids_;
 
     // Owned memory infos registered with each OrtEpDevice (a default and a pinned one per
     // device). These must outlive the EpDevice objects that reference them.

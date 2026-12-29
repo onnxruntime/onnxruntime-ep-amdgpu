@@ -7,13 +7,16 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <mutex>
 #include <string_view>
 #include <vector>
 
-#include "common/enumerate.h"
 #include "common/dynamic_library.h"
+#include "hip/utils.h"
 
 #include "gpu_options.h"
 #include "gpu_ep.h"
@@ -97,6 +100,41 @@ void RemoveLiveFactory(const ProviderFactory* factory) {
 bool OwnsCustomOpDomains(const ProviderFactory* factory) {
     std::lock_guard lock{g_factories_mutex};
     return !g_factories.empty() && g_factories.front().factory == factory;
+}
+
+int HipDeviceCount() noexcept {
+#ifdef _WIN32
+    // HIP is delay-loaded: calling into it when the library cannot be loaded crashes the process.
+    if (LoadLibraryA("amdhip64_7.dll") == nullptr) {
+        return 0;
+    }
+#endif
+    int count{};
+    return hipGetDeviceCount(&count) == hipSuccess ? count : 0;
+}
+
+// Device id for the memory infos of the gpu_index-th AMD GPU. The backends use it as a HIP ordinal.
+// HIP and DXGI can enumerate adapters in different orders, so match them by LUID. A GPU that HIP
+// does not list gets an id past the last HIP device, which only DirectML can use. Without a LUID
+// (Linux) the AMD GPUs are taken to be in HIP order.
+int DeviceIdFor(const Ort::ConstHardwareDevice& device, int gpu_index, int hip_device_count) noexcept {
+    const char* luid_str = device.Metadata().GetValue("LUID");
+    if (luid_str == nullptr) {
+        return gpu_index;
+    }
+    const uint64_t luid = std::strtoull(luid_str, nullptr, 10);
+    for (int i = 0; i < hip_device_count; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+            continue;
+        }
+        uint64_t hip_luid = 0;
+        std::memcpy(&hip_luid, prop.luid, sizeof(hip_luid));
+        if (hip_luid == luid) {
+            return i;
+        }
+    }
+    return hip_device_count + gpu_index;
 }
 
 // On failure the slot may hold a partially loaded library; the caller resets it.
@@ -221,7 +259,6 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
     // how the compiler-process registration failed before this guard). ORT sets the env config
     // BEFORE calling CreateEpFactories (Environment::RegisterExecutionProviderLibrary), so it is
     // readable here, in the factory constructor.
-    bool allow_virtual = false;
     {
         OrtKeyValuePairs* env_cfg = nullptr;
         if (ep_api.GetEnvConfigEntries(&env_cfg) == nullptr && env_cfg != nullptr) {
@@ -230,7 +267,7 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
             kv.GetKeyValuePairs(keys, values);
             for (size_t idx = 0; idx < keys.size(); ++idx) {
                 if (strcmp(keys[idx], kOrtEnvAllowVirtualDevices) == 0 && strcmp(values[idx], "1") == 0) {
-                    allow_virtual = true;
+                    allow_virtual_ = true;
                     break;
                 }
             }
@@ -291,7 +328,7 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
     // under the Win32k-disable mitigation of the WebNN Compiler process. DirectML-only there,
     // and deliberately so, hence no load attempt and no warning.
     constexpr auto kSkippedVirtual{"not loaded in a virtual-device (WebNN compiler) process"};
-    if (allow_virtual) {
+    if (allow_virtual_) {
         mgx_backend_.load_error = kSkippedVirtual;
     } else {
         LoadBackend(mgx_backend_, Backend::MIGraphX, migraphxBackend, kMIGraphXBackend,
@@ -300,7 +337,7 @@ ProviderFactory::ProviderFactory(const ApiPtrs& api_ptrs, const OrtApiBase* ort_
 
     // hip (morphizen) backend: only present when built with USE_HIP.
 #ifdef USE_HIP
-    if (allow_virtual) {
+    if (allow_virtual_) {
         hip_backend_.load_error = kSkippedVirtual;
     } else {
         LoadBackend(hip_backend_, Backend::Hip, hipBackend, ep_name_.c_str(),
@@ -376,10 +413,10 @@ Ort::Status ProviderFactory::CreateBackend(Backend backend, gsl::span<const OrtH
         return MAKE_STATUS(ORT_FAIL, ToString(backend), " backend requested, but it is unavailable: ",
             library.load_error);
     }
-    // The hip backend picks the GPU it runs on among the selected devices; the other backends
-    // choose their device themselves.
-    if (backend != Backend::Hip) {
-        devices = {};
+    // The hip backend picks the GPU it runs on among the selected devices; the other backends run
+    // on the first one and accept no more than that.
+    if (backend != Backend::Hip && !devices.empty()) {
+        devices = devices.first(1);
     }
     const std::vector<const OrtKeyValuePairs*> ep_metadata(devices.size(), nullptr);
     RETURN_IF_ERROR(library.factory->CreateEp(library.factory, devices.data(), ep_metadata.data(), devices.size(),
@@ -388,6 +425,11 @@ Ort::Status ProviderFactory::CreateBackend(Backend backend, gsl::span<const OrtH
     get_telemetry = library.telemetry;
     backend_ep_factory_ = library.factory;
     return STATUS_OK;
+}
+
+std::optional<int> ProviderFactory::GetDeviceId(const OrtHardwareDevice* device) const {
+    const auto it = device_ids_.find(device);
+    return it != device_ids_.end() ? std::optional{it->second} : std::nullopt;
 }
 
 const char* ProviderFactory::GetName() const {
@@ -402,25 +444,17 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
     const gsl::span<OrtEpDevice*>& ep_devices, size_t& num_ep_devices) noexcept
 {
     num_ep_devices = 0;
-    for(const auto& [i, device] : enumerate(devices)) {
+    const int hip_device_count = allow_virtual_ ? 0 : HipDeviceCount();
+    int gpu_index = 0;
+    for (const auto& device : devices) {
         if (num_ep_devices >= ep_devices.size()) {
             break;
         }
         if (device.VendorId() == amd::VendorId && device.Type() == OrtHardwareDeviceType_GPU) {
             Ort::EpDevice ep_device{*this, const_cast<Ort::ConstHardwareDevice&>(device)};
 
-            Ort::ConstKeyValuePairs metadata = ep_device.Device().Metadata();
-
-            // Use DxgiAdapterNumber from device metadata as the device_id when available,
-            // so the memory info device matches what DX12 uses to identify the adapter.
-            int device_index = i;
-            std::vector<const char*> keys, values;
-            metadata.GetKeyValuePairs(keys, values);
-            for (size_t idx = 0; idx < keys.size(); ++idx) {
-                if (strcmp(keys[idx], "DxgiAdapterNumber") == 0) {
-                    device_index = std::atoi(values[idx]);
-                }
-            }
+            const int device_id = DeviceIdFor(device, gpu_index++, hip_device_count);
+            device_ids_.insert_or_assign(device, device_id);
 
             // amdgpu-ep owns these memory info objects for the factory lifetime.
             // The Allocator wrapper's Info() returns the memory info it was created for,
@@ -428,12 +462,12 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
             // OrtDevice.
             OrtMemoryInfo* gpu_memory_info{};
             RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
-                amd::VendorId, device_index, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info));
+                amd::VendorId, device_id, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info));
             memory_infos_.push_back(gpu_memory_info);
             RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, gpu_memory_info));
             OrtMemoryInfo* pinned_memory_info{};
             RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("pinned", OrtMemoryInfoDeviceType_GPU,
-                amd::VendorId, device_index, OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator, &pinned_memory_info));
+                amd::VendorId, device_id, OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator, &pinned_memory_info));
             memory_infos_.push_back(pinned_memory_info);
             RETURN_IF_ERROR(ep_api.EpDevice_AddAllocatorInfo(ep_device, pinned_memory_info));
             ep_devices[num_ep_devices++] = ep_device.release();
@@ -502,9 +536,11 @@ Ort::Status ProviderFactory::GetSupportedDevices(const std::vector<Ort::ConstHar
                     OrtKeyValuePairs* ep_opts = nullptr;
                     ort_api.CreateKeyValuePairs(&ep_opts);
                     if (!target_arch.empty()) ort_api.AddKeyValuePair(ep_opts, "target_architecture", target_arch.c_str());
+                    // HIP is not called in this process, so the physical GPUs hold ids 0..gpu_index-1.
+                    device_ids_.insert_or_assign(virtual_device_, gpu_index);
                     OrtMemoryInfo* gpu_memory_info{};
                     RETURN_IF_ERROR(ort_api.CreateMemoryInfo_V2("default", OrtMemoryInfoDeviceType_GPU,
-                        amd::VendorId, 0, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info));
+                        amd::VendorId, gpu_index, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator, &gpu_memory_info));
                     memory_infos_.push_back(gpu_memory_info);
                     OrtEpDevice* vep = nullptr;
                     if (ep_api.CreateEpDevice(this, virtual_device_, nullptr, ep_opts, &vep) == nullptr && vep != nullptr) {

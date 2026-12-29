@@ -1,10 +1,12 @@
 // Copyright (c) Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <DirectML.h>
@@ -423,6 +425,9 @@ OrtStatus* ORT_API_CALL ProviderFactory::CreateEpImpl(OrtEpFactory* this_ptr,
         // Win32k-locked WebNN Compiler process (a session config entry, reliable across the
         // Python/native CRT boundary). TODO: subsume into the ORT virtual-device path.
         bool compile_only_opt = false;
+        // ep.directml.memory_device_id: device id the wrapper registered the selected GPU's memory
+        // infos with. ORT finds the session allocator by it.
+        int memory_device_id = 0;
         {
             OrtKeyValuePairs* config_entries = nullptr;
             if (factory->ort_api.GetSessionOptionsConfigEntries(session_options, &config_entries) == nullptr
@@ -437,6 +442,8 @@ OrtStatus* ORT_API_CALL ProviderFactory::CreateEpImpl(OrtEpFactory* this_ptr,
                         enable_ep_context = (value == "1" || value == "true");
                     else if (key == "ep.directml.compile_only")
                         compile_only_opt = (value == "1" || value == "true");
+                    else if (key == "ep.directml.memory_device_id")
+                        memory_device_id = ToInteger<int>(value);
                 }
             }
         }
@@ -512,12 +519,9 @@ OrtStatus* ORT_API_CALL ProviderFactory::CreateEpImpl(OrtEpFactory* this_ptr,
                 // The factory caches ONE ID3D12Device for the whole process (the host-accessible
                 // allocator and data transfer are built on it and OGA caches pointers into it), so a
                 // later session that selects a different GPU cannot be honored without rebuilding that
-                // shared state. Reuse the existing device in that case.
-                if (requested_luid) {
-                    const LUID current = factory->d3d12_device->GetAdapterLuid();
-                    if (!LuidsEqual(current, *requested_luid)) {
-                        DML_PERF_LOG("[DirectML] selected device differs from the process device; reusing existing device");
-                    }
+                // shared state. Fail instead of running it on the wrong GPU.
+                if (requested_luid && !LuidsEqual(factory->d3d12_device->GetAdapterLuid(), *requested_luid)) {
+                    throw std::runtime_error("DirectML already runs on another GPU in this process");
                 }
             } else {
                 factory->d3d12_device = factory->CreateD3d12Device(requested_luid ? &*requested_luid : nullptr);
@@ -543,7 +547,8 @@ OrtStatus* ORT_API_CALL ProviderFactory::CreateEpImpl(OrtEpFactory* this_ptr,
             enable_host_accessible,                // opt-in from ep.directml.enable_host_accessible
             enable_graph_capture,                  // opt-in from ep.directml.enable_graph_capture (runtime fusion)
             enable_ep_context,                     // opt-in from ep.context_enable (EPContext generate)
-            compile_only);                         // opt-in from ep.directml.compile_only (device-less AOT)
+            compile_only,                          // opt-in from ep.directml.compile_only (device-less AOT)
+            memory_device_id);                     // from ep.directml.memory_device_id
 
         // keep a non-owning raw pointer to the EP for use in the data transfer implementation
         factory->m_ep_raw = factory->m_ep.get();
@@ -855,16 +860,14 @@ Microsoft::WRL::ComPtr<ID3D12Device> ProviderFactory::CreateD3d12Device(const LU
     // selected a device for this EP (requested_luid), the adapter whose InstanceLuid matches wins.
     size_t chosen_index = SelectPreferredAdapterIndex(rankedAdapters);
     if (requested_luid != nullptr) {
-        for (size_t i = 0; i < rankedAdapters.size(); ++i) {
+        const auto it = std::find_if(rankedAdapters.begin(), rankedAdapters.end(), [&](const auto& candidate) {
             LUID adapter_luid{};
-            if (TryGetAdapterInstanceLuid(rankedAdapters[i].Get(), adapter_luid) &&
-                LuidsEqual(adapter_luid, *requested_luid)) {
-                chosen_index = i;
-                break;
-            }
+            return TryGetAdapterInstanceLuid(candidate.Get(), adapter_luid) && LuidsEqual(adapter_luid, *requested_luid);
+        });
+        if (it == rankedAdapters.end()) {
+            throw std::runtime_error("the selected GPU is not available to DirectML");
         }
-        // If the selected device is not among the DML-capable adapters, fall back to the heuristic
-        // pick rather than failing device creation.
+        chosen_index = static_cast<size_t>(std::distance(rankedAdapters.begin(), it));
     }
 
     auto adapter = rankedAdapters[chosen_index];
