@@ -1387,6 +1387,25 @@ try {
         "[mgx-prewarm] unknown exception during hipGraph prewarm");
 }
 
+std::string ExecutionProvider::ProgramOptionsKey() const
+{
+    std::string key{"fp16=" + std::to_string(enable_fp16_) + ";bf16=" + std::to_string(enable_bf16_)
+        + ";tune=" + std::to_string(exhaustive_tune_) + ";"};
+    // calibrate_and_quantize ignores the int8/fp8 flags and ranges unless this holds.
+    if ((enable_int8_ != enable_fp8_) && int8_calibration_cache_available_) {
+        key += enable_int8_ ? "int8;" : "fp8;";
+        std::vector<std::pair<std::string_view, float>> ranges{dynamic_ranges_.begin(), dynamic_ranges_.end()};
+        std::sort(ranges.begin(), ranges.end());
+        for (const auto& [name, range] : ranges) {
+            std::array<char, 32> text{};
+            const auto [end, ec] = std::to_chars(text.data(), text.data() + text.size(), range);
+            key += std::to_string(name.size()) + ":" + std::string{name} + "="
+                + std::string{text.data(), end} + ";";
+        }
+    }
+    return key;
+}
+
 Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGraph& graph,
     const Ort::ConstNode& fused_node, const Map<size_t>& input_name_indices, const Map<size_t>& output_name_indices,
     const std::string& mxr_prefix, OrtNodeComputeInfo*& node_compute_info, OrtNode*& ep_context_node)
@@ -1426,8 +1445,6 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
             graph_id.c_str(), effective_mlss_use_specific_ops.c_str(), compute_capability_.c_str());
         effective_mlss_use_specific_ops.clear();
     }
-    const std::string effective_mxr_prefix{
-        mxr_prefix + hash::ToHex(std::string_view{effective_mlss_use_specific_ops}) + "-"};
     std::string onnx_string;
     if (!model_proto.SerializeToString(&onnx_string) || onnx_string.empty()) {
         return Ort::Status{"Serializing a model proto to string failed!", ORT_EP_FAIL};
@@ -1478,6 +1495,26 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
         "dynamic batching instead, disable ep.context_enable and configure "
         "ORT_MIGRAPHX_MAX_DYNAMIC_BATCH and, optionally, ORT_MIGRAPHX_COMPILE_BATCHES.");
 
+    const auto external_data_dir{external_data_dir_.empty() ? model_path.parent_path() : external_data_dir_};
+    // The graph id only covers structure and the model file name, so different weights or
+    // precision options would otherwise load each other's programs from the cache.
+    std::string content_id;
+    if (!effective_cache_dir.empty() || context_enable_) {
+        if (auto id{GenerateProgramContentId(onnx_string, model_proto, in_memory_initializers,
+                external_data_dir, ProgramOptionsKey())}) {
+            content_id = std::move(*id);
+        } else {
+            RETURN_IF(context_enable_, "ep.context_enable is set but the external initializer data of ",
+                subgraph_name, " cannot be read to identify its compiled program.");
+            ORT_CXX_LOGF_NOEXCEPT(logger_, ORT_LOGGING_LEVEL_WARNING,
+                "[mgx-cache] cannot read the external initializer data of %s to identify its compiled "
+                "program; continuing without the compiled-model cache", subgraph_name.c_str());
+            effective_cache_dir.clear();
+        }
+    }
+    const std::string effective_mxr_prefix{mxr_prefix
+        + hash::ToHex(std::string_view{effective_mlss_use_specific_ops}) + "-" + content_id + "-"};
+
     migraphx::program program;
     migraphx::onnx_options onnx_options;
 
@@ -1504,8 +1541,6 @@ Ort::Status ExecutionProvider::CreateNodeComputeInfoFromGraph(const Ort::ConstGr
         loaded_from_cache = !force_recompile_ && load_compiled_program(program, mxr_path);
         backend_telemetry_.loaded_from_cache = loaded_from_cache;
         if (!loaded_from_cache) {
-            const auto external_data_dir{external_data_dir_.empty() ?
-                model_path.parent_path() : external_data_dir_};
             onnx_options.set_external_data_path(external_data_dir.string());
             in_memory_initializers.Register(onnx_options);
             program = migraphx::parse_onnx_buffer(onnx_string, onnx_options);

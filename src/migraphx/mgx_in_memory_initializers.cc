@@ -9,8 +9,6 @@
 namespace mgx_ep {
 
 namespace {
-// Only informational (e.g. in dumped subgraphs): MIGraphX resolves the data by tensor name.
-constexpr const char* kInMemoryLocation{"*/_MIGRAPHX_EP_IN_MEMORY_/*"};
 // Half of protobuf's 2 GB limit, leaving the rest for the graph itself.
 constexpr std::size_t kMaxInlineBytes{std::size_t{1} << 30};
 }  // namespace
@@ -22,7 +20,7 @@ HandleInitializerDataFunc InMemoryInitializers::Collector()
         is_external = !data.empty();
         if (is_external) {
             entries_.push_back({value_info.GetName(), data});
-            location = kInMemoryLocation;
+            location = kLocation;
             offset = 0;
         }
         return STATUS_OK;

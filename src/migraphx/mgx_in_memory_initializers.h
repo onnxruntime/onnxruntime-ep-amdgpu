@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <gsl/span>
@@ -20,6 +21,15 @@ namespace mgx_ep {
 // proto. The proto then only carries the graph structure, keeping it below protobuf's 2 GB limit.
 class InMemoryInitializers {
 public:
+    struct Entry {
+        std::string name;
+        gsl::span<const std::byte> data;
+    };
+
+    // The external-data location written for recorded initializers. Only informational (e.g.
+    // in dumped subgraphs): MIGraphX resolves the data by tensor name.
+    static constexpr std::string_view kLocation{"*/_MIGRAPHX_EP_IN_MEMORY_/*"};
+
     // GraphToProto hook: marks each non-empty in-memory initializer as external and records
     // a view of its data. The views point into ORT-owned memory, valid only during Compile.
     HandleInitializerDataFunc Collector();
@@ -35,11 +45,9 @@ public:
     // Register the data with MIGraphX; must precede every parse_onnx_buffer of the proto.
     void Register(migraphx::onnx_options& onnx_options) const;
 
+    const std::vector<Entry>& Entries() const { return entries_; }
+
 private:
-    struct Entry {
-        std::string name;
-        gsl::span<const std::byte> data;
-    };
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<std::byte[]>> storage_;
 };

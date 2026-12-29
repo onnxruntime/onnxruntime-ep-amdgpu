@@ -557,6 +557,9 @@ private:
         const Map<size_t>& input_name_indices, const Map<size_t>& output_name_indices, const std::string& mxr_prefix,
         OrtNodeComputeInfo*& node_compute_info, OrtNode*& ep_context_node);
 
+    // The options that calibrate_and_quantize and compile_program apply, as a cache key part.
+    std::string ProgramOptionsKey() const;
+
     Ort::Status CreateNodeComputeInfoFromCache(const Ort::ConstGraph& graph, const Ort::ConstNode& fused_node,
         const Map<size_t>& input_name_indices, const Map<size_t>& output_name_indices,
         OrtNodeComputeInfo*& node_compute_info);
